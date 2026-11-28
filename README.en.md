@@ -10,6 +10,10 @@ Current version **0.49** · single instance · MIT license. The original was a "
 
 ---
 
+![WZXP main window](docs/images/ui-main.png)
+
+<p align="center"><sub>Main window: sessions and settings on the left, the welcome screen with a few ready-made prompts in the middle, the input box and runtime status at the bottom. The UI is drawn on a self-painted canvas, so it looks the same from XP to Windows 11.</sub></p>
+
 ## 1. Quick start
 
 ### Prebuilt downloads
