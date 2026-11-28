@@ -1,0 +1,48 @@
+# ── 构建产物 ─────────────────────────────────────────────
+# FPC 的中间文件散落在各单元旁边，不集中在 lib/
+*.o
+*.ppu
+*.a
+*.or
+*.rst
+*.compiled
+*.bak
+*.tmp
+
+# 可执行文件
+/wzxp.exe
+/wzxp
+/lib/
+/build/
+
+# 资源编译产物：由 appicon.rc 经 fpcres 生成
+# （version.res 例外——它由 tools/mkver.py 生成后随仓库提供，
+#   这样没有 python 的机器也能直接编译）
+appicon.res
+wzxp.res
+!version.res
+
+# ── 运行时数据 ───────────────────────────────────────────
+# 程序首次运行会在 exe 旁边建 .wzxp\：配置、会话、记忆、技能副本
+/.wzxp/
+/wzxp.json
+/memory/
+/WORK/
+
+# mock 服务器的运行日志（保留目录本身）
+/mock/logs/*
+!/mock/logs/.keep
+
+# ── 发行产物 ─────────────────────────────────────────────
+# 安装包与便携 ZIP 走 Gitee「发行版」附件，不进仓库
+/dist/
+
+# ── 工具与编辑器 ─────────────────────────────────────────
+__pycache__/
+*.pyc
+.workbuddy/
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini

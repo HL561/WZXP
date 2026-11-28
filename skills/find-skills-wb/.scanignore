@@ -1,0 +1,6 @@
+# Files scan_candidate.py must not scan inside THIS skill.
+# This skill's own job is to *list* attack signatures, so references/security-scan.md
+# contains every L1/L2 pattern as an example. Scanning it would flag the checklist
+# as an attacker on every run. One fragment per line, '#' starts a comment.
+references/security-scan.md
+scripts/scan_candidate.py

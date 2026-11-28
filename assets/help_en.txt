@@ -1,0 +1,703 @@
+WZXP User Guide
+Version 0.49  |  Windows desktop AI client  |  Runs from XP SP3 up
+============================================================
+
+# WZXP - Desktop AI Client
+
+> Built for old systems: it started from a need during Windows XP maintenance - browser-based tools were awkward on old machines, and old TLS stacks could not reach modern AI APIs. So it is a single natively compiled exe: about 6.5 MB, no runtime dependencies, double-click to run, XP SP3 and up, and just as happy on modern Windows.
+>
+> Goal: a small desktop application that works on older and mixed systems and makes it easy to plug in AI, letting the model actually do work on the local machine.
+
+Current version 0.49 - single instance - MIT license. The UI is a native window, not a browser shell; tool calling, context folding, skills, memory, MCP, browser automation and native Windows tools all run locally.
+
+---
+
+## 1. Quick start
+
+1. Double-click `wzxp.exe` (on XP it silently starts the built-in TLS bridge; see section 3).
+2. Click **Settings** in the sidebar, enter your API Key and model; the Key is also read from the environment variables `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`.
+3. Type a question, Enter to send / Shift+Enter for a new line. The model can call local tools (with approval), and replies support Markdown rendering and select-and-copy.
+
+Command-line options (all optional):
+
+| Option | Purpose |
+| --- | --- |
+| `--config=<path>` | Use a specific config file, skip auto-detection |
+| `--engine=<name>` | Engine: `deepseek` / `openai` / `codex` ... |
+| `--workdir=<dir>` | Default session working directory (defaults to `<exe folder>\WORK`) |
+| `--skills-dir=<dir>` | Skills directory |
+| `--memory-dir=<dir>` | Memory root directory |
+| `--mcp=<path>` | Path to `.mcp.json` |
+
+The program is single-instance: double-clicking again does not start a second process, it just restores and focuses the running window. The mutex is `WZX.SingleInstance.v1`; to run two copies for debugging, close the first one.
+
+## 2. What it can do
+
+| Feature | Description |
+| --- | --- |
+| Multi-round tool calls | `tool_calls` -> execute -> feed back -> ask again, bounded by steps/time/tokens (limit master switch is OFF by default) |
+| Streaming output | SSE shown as it arrives; long replies fold and scroll inside blocks; no UI freeze or flicker while streaming |
+| Tool approval | Write tools prompt before running: allow once / allow for this session / deny; read-only tools never ask |
+| Read-only mode | One click rejects all write tools, status marker in the top bar |
+| API Key encryption | Stored via Windows DPAPI, ciphertext bound to the current user and machine; old plaintext configs migrate on save |
+| Session management | Multiple sessions with independent history and work dirs; right-click rename / archive / delete; reopens the last selected session |
+| Scheduled tasks | Run a prompt or local command on a schedule into a fixed "Scheduled tasks" session, in the background; only while the program is running |
+| Interject while running | Type during a task and press Enter to hand the message to the current turn; anything too late starts the next turn |
+| Turn timing | Each think/tool duration is shown next to its label or card title; status bar shows turn time, session-cumulative input/output tokens and token speed (sampled every 5 s; speed = current total - previous total, in K tok/s; both counts are whole-session totals and are persisted in session.json) |
+| Top-bar state | Shows "Thinking N s / Writing / Running <tool> / Ready"; the thinking timer refreshes every second |
+| Skills | `.wzxp\skills\<name>\skill.md` loaded on demand; install skills from a folder / ZIP |
+| Three memory layers | Global memory injected every turn; session goal and notes on demand; conversation log written automatically |
+| MCP client | stdio subprocess + JSON-RPC 2.0; disabled by default, enable in Settings |
+| CDP browser automation | Attach to Chrome/Edge debug port for eval / click / text / shot |
+| Native Windows tools | Process, registry read, disk, command execution; `python` / `node` tools registered when interpreters are found |
+| Environment check | Probes Python / Node.js / bash at startup, asks if missing, then hands install instructions to the model |
+| Bilingual UI | Auto (follow system) / Chinese / English; four themes and adjustable fonts |
+
+## 3. XP and old systems: the TLS bridge
+
+XP SP3's SChannel only supports TLS 1.0, while modern AI APIs require TLS 1.2+, so a direct connection fails with `Error 12157: security channel setup failed`. The fix is a local TLS bridge (`wxtlsbridge.exe`, Go 1.10.8 / 386):
+
+- When the OS major version is <= 5 (2000/XP/2003), HTTPS requests go to `http://127.0.0.1:18781` with the real target in the `X-Wx-Upstream` header; the bridge handshakes with Go's own TLS stack and does NOT skip certificate validation. XP cannot read the system root store, so the bridge checks against 5 bundled roots (DigiCert G2/CA/G3, ISRG X1, GlobalSign Root R46); a new CA needs its root added to bridge/certs.go and the bridge rebuilt.
+- The bridge is located in this order: exe folder -> `bridge\` -> `..\bridge\` -> extracted from an embedded resource to `%LOCALAPPDATA%\WZX\`. On XP, copying only `wzxp.exe` is enough; the first extraction is about 3.5 MB and an antivirus may prompt once - allow it.
+- The bridge listens on loopback only, starts with the main program, exits when the parent exits (including crashes or force-kill), and self-exits after 15 minutes idle.
+- A message "request forwarded through local TLS bridge" in the chat means the bridge was used; `set WXD_TLS=always` forces the bridge, `WXD_TLS=never` forces direct, default `auto` (bridge only on XP/2003).
+
+## 4. Configuration and data
+
+Config and data now live in the `.wzxp\` subfolder next to the exe (`wzxp.json`, `.mcp.json`, `skills`, `memory`). Old locations next to the exe (flat `wzxp.json` / `wzx.json` / `.mcp.json`, `skills`, `memory`) are migrated into `.wzxp\` on first start, with the old files left in place as backup; old locations outside the exe folder (current folder, `%USERPROFILE%\.wzxp\`, `.wzx\`) are still read but never migrated. Lookup order for all: explicit CLI argument -> exe folder `.wzxp\` -> old exe-folder locations -> current folder -> old user-profile locations. Saving merges: read old file -> overwrite known keys -> write back, so unknown hand-added keys and Chinese text are preserved.
+
+```
+wzxp.json                        config (engine/model/key/switches/limits/prompts/UI/approval/deps...)
+skills/<name>/skill.md           skill body (YAML frontmatter: name/description/emoji/requires/os)
+memory/global/memory.jsonl       cross-session global memory
+memory/sessions/<id>/            session meta session.json and message log messages.jsonl
+memory/schedule.json             scheduled tasks (results always written to the session named by session_id)
+<workdir>/.wzxp/memo/<id>.jsonl   session-level goal, notes and automatic log
+```
+
+`memory/` is runtime data; deleting it only loses history, not the ability to start. `memory.enabled=false` only disables the global-memory tools; chat history is still read and written.
+
+Security notes: Keys are encrypted with DPAPI into `api_key_enc` (cannot be decrypted on another machine or account; the ciphertext is preserved); write tools prompt for approval by default; scheduled tasks skip approval while running - do not schedule prompts that run `shell` or write files.
+
+For the meaning, defaults and failure modes of every parameter, see "Settings window parameters" at the end of this guide.
+
+## 5. UI at a glance
+
+```
++------------------+------------------------------------------------------------+
+| W  WZXP          | [engine.model] [folder] [purpose v]                          | top bar
+| DOS.VBS.Web      |   assistant reply (Markdown / code blocks / tool cards)      |
+| + New chat       |   --------------------------------------------------------  |
+| Settings         |   [Read-only][Tool calls][Clear][Add files]                 | tool row
+|                  |   [ input box: Enter send / Shift+Enter newline ]            |
+| session list     |   status: engine . folder . usage . context . cache         |
++------------------+------------------------------------------------------------+
+```
+
+- The sidebar has only "New chat" and "Settings", collapsible (`Ctrl+B`); right-click a session to rename / archive / delete.
+- Settings is one dialog with eight tabs: Settings / Appearance & Language / Tools / Skills / Memory / MCP / Scheduled tasks / Working directory.
+- Four themes (Graphite / Sandstone default light / Porcelain / Midnight), UI and monospace fonts, sizes and language are all adjustable and remembered.
+- Assistant bubbles and tool cards support drag-select copy, double-click to select a whole entry, right-click copy; long content folds and scrolls inside without jumping on expand/collapse.
+- The "About" link at the right end of the sidebar brand line holds the version, reward QR code and contact info; click the email to copy it.
+
+## 6. Known limitations
+
+- Windows only.
+- Theme switching maps existing controls from the old palette instead of rebuilding the UI; a few UI elements may keep their original color.
+- Text is slightly blurry at 125% scaling; functionality is unaffected.
+- Scheduled tasks have no background service: closing the program stops them; on reopen only the most recent missed run is made up. Approval is auto-allowed while they run.
+- Browser automation needs Chrome or Edge installed, otherwise `browser_*` tools are not registered.
+- XP uses the TLS bridge by default; if the bridge is unavailable it falls back to direct with relaxed certificate checks and shows a note in the chat (modern systems never relax by default).
+
+## 7. Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Only an empty window on start | No Key configured: open Settings and fill one in, or set the environment variable |
+| Error right after sending | Invalid Key / wrong Base URL / model name not offered by that gateway; the raw error shows in the chat |
+| Stuck at "running N s" | Network issue or gateway without streaming support; turn off "Streaming" in Settings and retry |
+| `shell` always denied | Read-only mode is on; click "Read-only" in the tool row to turn it off |
+| Skill count shows 0 | No skills in `.wzxp\skills\`; put the skill folder there or pass `--skills-dir=` |
+| Says the program is already running | Single-instance limit: a previous `wzxp.exe` is still in the background. End it in Task Manager and start again |
+| Theme reverts after restart | Config file is not writable (read-only folder / UAC); check the status bar for a save failure |
+| Error 12157 (XP) | The bridge did not start and it fell back to direct; read the path / error code in the message, or put `wxtlsbridge.exe` next to the exe |
+| Chat says "relaxed certificate validation" | Normal on XP (no SNI + old root store); the message includes the peer certificate subject to verify the site |
+| Key blank / asks to refill | Switched account or machine (DPAPI binds user + machine); just fill it once - the old ciphertext is kept |
+| A confirmation pops for every command | In Settings uncheck "Enable tool approval" or check "Auto approve"; or click "Allow for this session" |
+| Python/Node installed but shown missing | Lookup order: PATH -> registry PATH -> registry install info -> app dir -> default dirs; still failing, put the interpreter next to the exe or add it to PATH |
+| A `*` after the version | Interpreter was not found on PATH, so a bare shell command may fail; use the full path shown |
+| Model forgets things after restart | Check the Memory tab: empty global memory means the model never called `memory_add`; session notes follow the work dir; chat log is queried on demand |
+
+## 8. Support this project
+
+If WZXP has saved you some time, feel free to buy the author a coffee.
+
+- **WeChat**: open the "About" window at the right end of the brand row in the sidebar and scan the QR code. Any amount is welcome, and it is entirely voluntary.
+- **Overseas / PayPal**: `yuyico123@outlook.com` (click the address in the "About" window to copy it in one step).
+
+Your support goes toward continued maintenance and adding compatibility with more systems and more AI providers.
+
+
+============================================================
+
+# Settings Window Parameters
+
+Applies to version 0.49.
+
+The Settings window has eight tabs: Settings, Appearance & Language, Tools, Skills, Memory, MCP, Scheduled tasks, Working directory. This section covers every parameter on the first tab "Settings", with the other seven tabs described at the end.
+
+Click "Settings" in the left sidebar to open it. Tabs are in one row on top; the bottom-right corner always has two buttons: **Save & Apply** and **Close**.
+
+---
+
+## Three general rules first
+
+1. Nothing takes effect until you click "Save & Apply".
+
+Close without saving and all changes are discarded (no confirmation, no warning). On a successful save the bottom shows "Saved and applied".
+
+2. A numeric box left empty or set to 0 means "leave this item unchanged", not "set to 0".
+
+All numeric boxes use the same parse: a positive integer is accepted, otherwise it counts as empty. So:
+
+- to restore a default you cannot enter 0 - enter the default value again;
+- clearing a filled box and saving changes nothing (the UI then shows the currently effective value again, so it looks like it did not clear).
+
+3. Out-of-range values are silently clamped.
+
+The UI only checks "is it a positive integer"; the real bounds are applied by the program. Entering 99999 does not error, it is clamped to the maximum.
+
+---
+
+## 1. Engine and model
+
+| UI item | Config key | Description |
+| --- | --- | --- |
+| Engine | `engine_type` | Drop-down (select only), lists all engines under `engines` |
+| Check balance | - | Button to the right of the engine row: detects the provider from the base URL, sends one read-only GET with this Key; does not change config |
+| Model | `engines.<name>.model` | Model name sent to the API; editable drop-down, "Read models" button fetches the list |
+| Base URL | `engines.<name>.base_url` | OpenAI-compatible base URL |
+| API Key | `engines.<name>.api_key_enc` | Encrypted Key |
+| Clear saved Key | - | When checked, saving deletes the Key |
+
+### Engine
+
+Each engine (`deepseek`, `openai`, `custom`, ...) keeps its own model, base URL, Key and context window, independently.
+
+Switching the engine in this drop-down immediately changes the three fields below to that engine's own values:
+
+- Model and Base URL -> that engine's stored values; if never configured, its built-in defaults (e.g. `openai` -> `gpt-4o` / `https://api.openai.com/v1`);
+- API Key -> the box is cleared and the gray hint shows that engine's mask; if no Key is stored it says "(no Key saved for this engine)". Plaintext is never shown; on save the target engine's Key is used;
+- Context window -> brought out if that engine stored one, otherwise left empty (= infer from the model name). Empty is intentional: carrying the previous engine's 128000 into an 8k model gets the request rejected by the server.
+
+Changing engine is a read operation; only "Save & Apply" writes config. Switching to look and then closing changes nothing.
+
+### Check balance
+
+The button to the right of the Engine drop-down. It detects the provider from the current base URL domain, sends one read-only GET with this Key, and shows the result in a popup; a short tag (e.g. `¥3.03`) stays next to the button and a summary is written to the status line at the bottom.
+
+| Provider | Balance URL |
+| --- | --- |
+| DeepSeek | `https://api.deepseek.com/user/balance` |
+| Xiaomi MiMo | `https://api.xiaomimimo.com/v1/platform/balance` |
+| Kimi / Moonshot | `https://api.moonshot.cn/v1/users/me/balance` |
+| OpenRouter | `https://openrouter.ai/api/v1/key` (fallback `/api/v1/credits`) |
+| OpenAI | `https://api.openai.com/v1/dashboard/billing/credit_grants` |
+| SiliconFlow | `.../v1/user/info` |
+| Other compatible gateways | tries `/user/balance`, `/v1/user/balance`, `/v1/users/me/balance` in order |
+
+Google / Vertex have no balance endpoint usable with an API Key; clicking just says "check in the console" and sends no request.
+
+The popup lists available balance, bonus / vouchers, top-up / cash, frozen, available credit, used and quota (only the fields the API returned), plus the `is_available` status and the actual URL used. CNY shows `¥`, USD `$`; if the currency is not reported only the number is shown; numeric fields show at most 6 decimals, never scientific notation.
+
+Notes:
+
+- Fully read-only: no config write, no chat quota spent. Key priority: typed in the box > stored for this engine > currently running engine; switching engines never uses the wrong Key.
+- The request runs on a worker thread, so a stalled network does not freeze Settings; closing the window does not wait for it. 401 / 403 stops immediately (retrying other paths will not help); the full reason is in the popup and the bottom status line.
+- Switching engines clears the short balance tag so one account's number is not left on another engine's row.
+- Balance checking is not part of the OpenAI-compatible protocol - every provider defines its own. Unknown proxy domains fall back to generic probing; all three 404 is normal - compare the URL in the popup with the provider's docs.
+
+### Model
+
+An editable drop-down: type a name directly, or click "Read models" to fetch a list and pick.
+
+"Read models" does `GET <base URL>/models` (part of the OpenAI-compatible protocol) with the Key in the box. Results are sorted, de-duplicated and filled into the drop-down; the name already in the box is not overwritten. Four results show "4 models" next to it; failure shows "Read failed", with the reason in the bottom status line (e.g. `HTTP 401: {"error":{"message":"invalid api key"}}`).
+
+Things to know:
+
+- The request runs on a worker thread; a stalled network does not freeze Settings; closing the window does not wait for it.
+- A Base URL of `.../v1` or `.../v1/chat/completions` is handled - the program falls back to `/models`.
+- It also reads the context length: if `/models` includes `context_length` / `context_window` / `max_model_len` / `max_input_tokens` (DeepSeek, OpenRouter, vLLM, LiteLLM do), it shows "N models, M with window" and fills the current model's window into "Context window". If the field is absent, or the API only returns `id`/`object`/`owned_by` (OpenAI official and Xiaomi mimo do), nothing is changed and the status line says "this API's /models has no context length; window stays at X, edit manually".
+- Picking a different model from the drop-down updates the window from the same metadata - so click "Read models" once and you need not set the window again. If the read value is wrong (a proxy changed it), edit once manually; the program only overwrites when you switch models.
+- It only lists models, it does not choose for you; it does not rename the model either. If a name in the config is no longer offered (e.g. `deepseek-v4-flash` is now `deepseek-flash`), the status line says "this name is not in the list".
+- Some gateways do not implement `/models` (404) or need a different auth header; just type the model name manually - chat is unaffected.
+
+The model name is sent verbatim. Common values: `deepseek-chat`, `deepseek-reasoner`, `gpt-4o`, `claude-sonnet-4-20250514`. A typo does not error on save; you get a 400 from the API on the next chat.
+
+### Base URL
+
+Enter the root path, without `/chat/completions` - the program appends it. Leave empty to use the engine's built-in default (DeepSeek uses `https://api.deepseek.com`).
+
+### API Key
+
+A password box with three independent states:
+
+- Empty and "Clear" unchecked -> keep the stored Key. The gray text in the box is a mask of the current Key, a hint, not the content.
+- Filled with a new value -> overwrite the old one.
+- "Clear saved Key" checked -> after saving this engine has no Key.
+
+On save the Key is encrypted with Windows DPAPI into `api_key_enc`. The encryption is bound to the current Windows account: copying the config to another machine or opening under another account cannot decrypt it, so that engine's Key is blank and the box hint shows only a mask. You must re-enter it - the program will not recover it automatically, but it will not erase the old ciphertext either (switching back to the original account still works).
+
+> Older configs stored plaintext `api_key`; the program still reads it and automatically converts to ciphertext on the first save.
+
+### Clear saved Key
+
+For handing the machine to someone else, a leaked Key, or switching accounts. Unchecking it does nothing.
+
+---
+
+## 2. Default working directory
+
+The starting folder for new sessions: the base for tool read/write paths, the `shell` working directory, and where session notes are stored.
+
+Default is `WORK` under the program folder (`<exe folder>\WORK`, created on first start). This keeps files written by the model separate from program files, so copying the whole folder to another machine takes the program and its work with it.
+
+- "Browse" on the right opens the system folder picker.
+- The path is normalized to absolute first (relative paths and `..` are expanded). If normalization fails it is silently ignored - no error, no change, looks like Save did nothing.
+- After saving it only affects sessions that never had their own directory. A session you gave a custom folder on the "Working directory" tab is unaffected.
+- The current session's folder can be changed temporarily on the "Working directory" tab; this field does not follow it.
+- "Follow default" sessions always use the current default, not the path recorded at their last save - so changing the default moves old sessions too.
+
+---
+
+## 3. Limits and gates
+
+This is the longest part of the Settings tab. It implements a "per-turn circuit breaker" with four gates, from cheapest to most expensive:
+
+| Gate | What it manages | Parameters |
+| --- | --- | --- |
+| Budget gate | Steps / wall clock / tokens, any over limit stops the turn | Max steps, Turn wall seconds, token budget, Turn token limit, Conversation token cap |
+| Repeat gate | Same tool + same arguments called repeatedly | Repeat call limit |
+| Stall gate | Same call returning identical content repeatedly | Stale result limit |
+| Abort gate | You click Stop | (none) |
+
+When a gate triggers it does not hard-cut. The program clears the tool list and asks once more, forcing the model to answer from information it already has - so you see a note like "blocked: xxx called the Nth time with identical arguments" rather than the conversation just ending.
+
+### Max steps - `max_steps`
+
+How many tool-call rounds in one turn. Default 100, max 300.
+
+A "step" is one full round trip of a tool call. Reading a file is one step, running a command is one step. Changing one module usually takes 10-30 steps; a cross-file refactor can easily reach 100 - hence the default of 100. Note the master switch is OFF by default: this and the following items only take effect when "Enable limits" is checked.
+
+### Turn wall seconds - `turn_wall_seconds`
+
+From the moment you ask to the end of the turn, the wall-clock ceiling. Default 1800 (30 min), range 1-7200.
+
+This is the total time "you wait for it to work", not a single command's timeout. Bulk crawling, test suites, dependency installs easily need more than 10 minutes, so the default is 30.
+
+### Repeat call limit - `repeat_stop`
+
+When the same tool with the same arguments is called N times, execution is refused from that point. Default 8, range 2-100.
+
+- Detection uses a fingerprint: tool name + hash of the normalized argument JSON. Different argument order or whitespace counts as the same call, so the model cannot get around it by reformatting.
+- The first N-1 calls are allowed; the Nth is blocked.
+- A "warning line" fixed at N-1 (not exposed in the UI) only reminds the model "the last result is in the previous message" and still allows execution.
+
+Lowering this makes the model give up on repeated probing sooner, but can hurt cases that intentionally poll (waiting for a build or a file to appear).
+
+### Stale result limit - `stale_stop`
+
+When the same call returns identical content this many times, it is judged stalled. Default 6, range 2-100.
+
+Typical case: repeatedly reading an unchanged file, or `git status` on the same output. Difference from the previous item: that one counts "how many calls", this one checks "is the returned content byte-for-byte the same".
+
+### Token budget (% of window) - `turn_token_percent`
+
+Percentage of the context window one turn (question to final answer) may consume. Default 80, range 10-100.
+
+```
+Turn budget = context window x percent / 100
+```
+
+It guards against a runaway tool loop: rereading files, rerunning commands, slowly filling the context.
+
+Note this measures cumulative spend, not "how full the context is right now": every request bills the entire history again as prompt, so three steps add up to two or three windows' worth. With a 50k window at 80%, one turn affords just over one step - a tool loop barely warming up then getting stopped is normal. Either enlarge the window or use the absolute limit below.
+
+### Turn token limit - `turn_token_limit`
+
+An absolute value not tied to the window. Default 0 (unset), range 1000-100000000. In the UI it is a drop-down: `0 / 30K / 50K / 100K / 200K / 500K / 1M / 2M`; choosing 0 means "unset".
+
+| This box | Turn budget uses |
+| --- | --- |
+| 0 | Context window x percent (the item above) |
+| A number | That number; percent no longer participates |
+
+If set, it wins - it is not min'd with the percent, otherwise "set a bigger limit but nothing changed" would be another baffling trap.
+
+- Cap a turn at 30k regardless of window -> choose `30K`;
+- 50k window but need 150k for a tool loop -> only `200K` works; the percent field is then ignored;
+- Back to percent -> choose `0` (the key is removed from config too, so it will not come back after restart).
+
+Exceeding it is still a soft landing: stop calling tools and make the model answer from what it has.
+
+### Conversation token cap - `conv_token_cap`
+
+Total tokens the whole conversation may consume. Default 50000000 (50 million), range 1000-100000000.
+
+In the UI this is a drop-down with six choices: 500K / 1M / 5M / 10M / 50M / 100M (1M = 1000000). Default 50M.
+
+This is a different concept from the previous item - do not confuse it with a "per-turn ceiling":
+
+| | Manages | On exceed | Recovery |
+| --- | --- | --- | --- |
+| Turn budget (percent / turn limit) | Spend in one turn | Stop calling tools this turn, answer from available info | Reset automatically next turn |
+| Conversation token cap | Cumulative spend of the whole chat | Same soft landing, plus a note that the conversation cap was reached | Only raise it in Settings or click "New chat" |
+
+The "Usage xx%" bar at the bottom of the sidebar is this session's cumulative usage divided by this number. For a meaningful percentage set a realistic value (e.g. 200k); 100000000 means unlimited and the bar stays at 0%.
+
+Under the two bars is a line "Cache hit xx%  hits / input" (English UI `Cache hit xx%`), no setting needed - it follows each API response:
+
+- The API only reports "how many input tokens hit cache"; the percentage is computed per turn: interfaces that provide `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` (DeepSeek) use `hit / (hit + miss)`, and those that only provide `cached_tokens` (OpenAI / OpenRouter) use `cached_tokens / prompt_tokens` - both keep the original formula, identical to previous versions. Only compatible gateways that report cached tokens outside `prompt_tokens`, producing `cached_tokens > prompt_tokens` (e.g. the qwen token-plan endpoint), get the denominator corrected to `prompt_tokens + cached_tokens` instead of showing 274% clamped to 100%. Each turn's denominator is computed separately and then summed, so different providers' accounting never gets mixed.
+- It is also a cost indicator: cached input is billed much cheaper. A stable prefix (system prompt, tool definitions and history unchanged) is what hits; DeepSeek uses 64-token cache units, so 0% on short prompts is normal.
+- Some APIs report no cache fields (Xiaomi mimo's `prompt_tokens_details` was `null` in testing); then the right side says "Not reported", not 0% - do not read "not reported" as "saved nothing". To see real numbers, switch to a provider that reports them (e.g. DeepSeek) on the Settings tab.
+- The numbers follow the session: besides `tokens`, `session.json` stores `cache_hit` / `cache_miss` / `cached_tokens` / `cache_prompt` (the accumulated per-turn denominator), shown again after restart. Old sessions without `cache_prompt` lost the per-turn data and cannot be recomputed, so they show "Not reported"; once that session produces a new turn with cache info, counting restarts from zero.
+
+> Older `turn_token_cap` meant "per-turn absolute limit", default 10 million = unlimited. After upgrade, reading exactly 10 million is treated as "unset" and falls to the new default (50 million); other values carry over. The key is now `conv_token_cap`, so future default changes will not be overridden by this migration.
+
+### Context window - `context_window`
+
+The maximum tokens this model accepts in one request. The small line next to it explains the behavior: 20% (max 16384) is reserved for the answer, the remaining 80% is history; at 80% history use, early messages start folding.
+
+In the UI it is a drop-down with three choices: 300K / 600K / 1M (1M = 1000000), default 1M. When the config has never set it, the effective window is also 1M (no more guessing 128K / 200K from the model name - guessing low folds too early and summarizes long material halfway through). If the API-reported window is not in the list (e.g. 128000), a temporary "128K" entry is added and selected; the box is never left empty.
+
+- Auto-fill: click "Read models" to the right of Model and the API-reported window is filled in if present; switching models in the drop-down does the same. If not reported, your value stays.
+- Switching engines uses the target engine's stored window; if none, back to the default 1M.
+- Too small: frequent folding, the model starts forgetting and answers off-topic.
+- Too large: beyond the server's real limit, the API returns `context_length_exceeded`.
+
+> Do not confuse "Context window" with "Token budget %": the former is the model's physical capacity, the latter is how much you allow spending this turn. Both use the same token count, but one describes capacity, the other spend.
+
+After filling window, budget and cap, the "Currently effective" line below computes the real values, e.g.:
+
+```
+Currently effective: usable window 40,000 (50,000 - reserved 10,000) / turn budget 32,000 (window 80%) / conversation cap 1,000,000 / fold Model 50%
+```
+
+If something looks off, check this line first - much faster than running a turn and guessing. (It is a single-line label; at a narrow window or 12pt the end may be cut off, so the fold part only shows "Model / Local + percent"; see the two lines above for detail.)
+
+### Context folding - `fold_mode`
+
+How to retire early messages when history reaches 80%, two modes:
+
+| Mode | Key value | Behavior |
+| --- | --- | --- |
+| Local summary (default) | `local` | Extract key points in place: take the opening characters of each message and join into one `[history summary] ...earlier N messages folded...`; no extra request |
+| Model compression | `model` | Do not fold first: send the messages to be folded in one compression request asking the model to summarize into "goal / done / key facts / todos", then fold that many messages at once with the summary prepended to the first context after the fold |
+
+- Model compression costs one extra request and a few more tokens (usage still counts in the sidebar and conversation cap).
+- If summarization fails (no content returned, request error, or you clicked Stop mid-way) or the result is not shorter, it automatically falls back to local summary and shows a note in the chat - the window still needs protecting.
+- Both modes show the summary block expanded with its body (title "v Summary of earlier chat (model compression / local fold)"); no extra click needed; scrolling over a long body scrolls the whole chat.
+
+### Fold percent - `fold_percent`
+
+How many messages to fold at once when triggered. Default 50, range 20-80; the UI offers `30 / 40 / 50 / 60 / 70`.
+
+- At least 4 messages must remain (`ctxMinKeep`), and the cut point backs up to the start of a user message so a question-answer pair is never split.
+- Too little: still over threshold after folding, so it folds again next turn and summaries stack up.
+- Too much: context drops too hard and the model forgets; 40-50 is recommended for long tasks.
+- Old configs without these two keys mean "local summary + 50%"; they are written to the config on save (`wzxp.json`, old configs stay `wzx.json`).
+
+### Thinking mode - `enable_thinking`
+
+Three states: **default (key absent, field not sent) / on / off**. When set, the top-level request body carries `"enable_thinking": true / false`. This is the field qwen-compatible APIs take via SDK `extra_body`; in raw HTTP it is a top-level key. Pure thinking models (QwQ, -thinking variants) cannot be turned off - the server decides. Gateways that only read `chat_template_kwargs.enable_thinking` (e.g. some vLLM setups) need their own adaptation.
+
+### Reasoning effort - `reasoning_effort`
+
+Adds `reasoning_effort` to the request body. **"Default" in the UI means the field is not sent** and the server decides; `low / medium / high` are offered, but any string accepted by the gateway can be typed in. Gateways or models that do not support the parameter handle it their own way; the app does not downgrade or retry automatically.
+
+### Enable limits - `guard_enabled`
+
+The master switch, OFF by default. While off: max steps counts as 100000 (effectively unlimited), all four gates are inactive, and repeat/stall are not blocked - a fresh install runs long tasks without being interrupted at "step 100" or "1800 seconds". Check here to enable braking.
+
+The thresholds above (100 steps / 1800 s / 50M) are thresholds, not switches: checking the master switch makes them actually participate.
+
+The three items below are sub-disables, meaningful only when the master switch is on:
+
+| UI item | Config key | Effect when disabled |
+| --- | --- | --- |
+| Disable budget limits | `guard_no_budget` | No limit on steps / time / tokens, but repeat and stall gates still work |
+| Disable repeat gate | `guard_no_repeat` | Same call may be made any number of times |
+| Disable stall gate | `guard_no_stale` | Identical results no longer count as a stall |
+
+Checking all three is roughly the same as turning off the master switch, but the UI still shows "Limits enabled".
+
+### Values at a glance
+
+| UI item | Config key | Default | Valid range |
+| --- | --- | --- | --- |
+| Max steps | `max_steps` | 100 | 1-300 |
+| Turn wall seconds | `turn_wall_seconds` | 1800 | 1-7200 |
+| Repeat call limit | `repeat_stop` | 8 | 2-100 |
+| Stale result limit | `stale_stop` | 6 | 2-100 |
+| Token budget (% of window) | `turn_token_percent` | 80 | 10-100 |
+| Turn token limit | `turn_token_limit` | 0 (unset) | 0 or 1000-100000000 |
+| Conversation token cap | `conv_token_cap` | 50000000 (drop-down 50M) | 1000-100000000 |
+| Context window | `engines.<name>.context_window` | 1000000 (drop-down 1M) | > 0 |
+| Context folding | `fold_mode` | `local` (local summary) | `local` / `model` |
+| Fold percent | `fold_percent` | 50 | 20-80 (UI offers 30-70) |
+| Thinking mode | `enable_thinking` | default (not sent) | `true` / `false`, if supported by the gateway |
+| Reasoning effort | `reasoning_effort` | default (not sent) | any string, commonly `low` / `medium` / `high` |
+
+> These numeric items are all drop-downs now (token ones use K/M notation):
+> max steps `20/30/40/60/80/100/150/200/300`, wall seconds `300/600/900/1800/3600/5400/7200`,
+> repeat limit `4/6/8/10/15/20/50/100`, stale limit `3/4/6/8/10/15/20/50`,
+> token budget `40/50/60/70/80/90/100`%, turn token limit `0/30K/50K/100K/200K/500K/1M/2M`,
+> fold percent `30/40/50/60/70`%.
+> If the config holds an off-list value (e.g. 27 steps from an old config), the drop-down temporarily adds an entry to show it;
+> picking another value returns to the standard list without silently changing that number.
+
+---
+
+## 4. Behavior switches
+
+### Streaming output - `stream`
+
+On by default. Text appears as the model generates it. Turn it off and the whole reply appears at once after generation, with no feedback in between - on long replies this can look like a freeze.
+
+Only needed when a proxy / gateway does not support SSE streaming (symptom: request hangs, or response is truncated).
+
+### Read-only mode - `read_only`
+
+Off by default. When on, it is a hard block at the execution layer, not a suggestion in the prompt:
+
+| Allowed (whitelist) | Rejected |
+| --- | --- |
+| `read_file`, `list_dir`, `use_skill`, `proc_list`, `reg_read`, `disk_usage`, `browser_text`, `memory_add/list`, `memo_add/list`, and MCP tools marked read-only | `shell`, `ps`, `python`, `node`, `vbs`, `write_file`, `memory_delete`, `memo_delete`, `browser_open/eval/click/shot` |
+
+When rejected the model is told "read-only mode is active, xxx was refused (you can turn it off in the UI)", so it switches to a read-only tool or answers directly.
+
+> `memory_add` / `memo_add` are writes but only to this program's own memory files, so they are on the whitelist - otherwise you could not "note something down" in read-only mode.
+
+Good for "just read the code and propose a plan, don't touch my files".
+
+### Enable tool approval - `approval.enabled`
+
+On by default. Before a non-read-only tool runs, a dialog asks you with three buttons: allow once / allow for this session / deny.
+
+- Read-only tools never prompt (reading files, listing folders, searching memory are harmless).
+- After "Allow for this session", no more prompts in this session; changing an approval setting or opening a new session resets it.
+- After "Deny" (or Esc) the model is told the user refused, and usually tries another route rather than retrying the same call.
+
+### Auto approve - `approval.auto`
+
+Off by default. When on, no dialog - tools are allowed directly, effectively muting approval while keeping the switch state.
+
+Only enable it when you are sure the current folder and task are safe. With it on and read-only off, the model can write files and run commands on your machine unattended.
+
+---
+
+## 5. Runtime environment
+
+| UI item | Config key | Default |
+| --- | --- | --- |
+| Check Python at startup | `deps.check_python` | on |
+| Check Node.js at startup | `deps.check_node` | on |
+| Check bash at startup | `deps.check_bash` | on |
+
+- The three switches control whether to self-check at startup. If something is missing, a confirmation appears listing what is missing, with three buttons:
+  - Let the model install: writes instructions into the input box and sends - what is missing, winget commands or official download pages, silent install flags, how to verify - and the model runs the install and verifies it on the spot.
+  - Later: do nothing this time, ask again next start.
+  - Never ask again: turns off all three switches above and saves immediately (re-check them in this table to restore).
+- Only missing items are installed: things already answering `--version` are not upgraded, reinstalled, or have their PATH changed. The program checks only once at startup; restart after installing for a fresh result.
+- Without an API Key the text stays in the input box unsent and the status bar says "fill in the Key and press Enter"; while another turn is running it does not interrupt, waiting for that turn to end.
+- The "Runtime environment" row shows results like `Python 3.13.9 | Node.js v20.12.0 | bash installed`. A `*` after a version means it was not found on PATH but via registry / a common install folder - hover for the exact source. "Not installed" means the corresponding `python` / `node` tool is not registered, so the model does not know about it.
+- On Windows bash usually comes from Git for Windows; if not on PATH it looks in `SOFTWARE\GitForWindows\InstallPath` and `C:\Program Files\Git\bin`; `System32\bash.exe` (the WSL entry) does not count.
+- "Re-check" rescans without a restart; click it right after installing Python / Node / Git.
+
+---
+
+## 6. Subsystem switches
+
+Three master switches. **Skills are off by default; memory and MCP are on by default** (skills must be enabled explicitly so an unconfigured app does not push a skill list into every request). All on the Settings tab; only "Save & Apply" takes effect (the switches on their own tabs act immediately - the two do not conflict, but are easy to mix up).
+
+### Enable skills - `skills.enabled`
+
+Scans skills in `.wzxp\skills\`. When off, `use_skill` is not in the turn's `tools` and the system prompt no longer lists skills. To disable just one skill, do not turn this off - use the Skills tab.
+
+### Enable memory - `memory.enabled`
+
+Cross-session global memory under `memory/` (long-lived facts and preferences) and the `memory_*` tools. When off:
+
+- `memory_add` / `memory_list` / `memory_delete` disappear from the request's `tools` (registration depends on `FMem.Enabled`, not "object exists");
+- the system prompt has no `[GLOBAL MEMORY]` section;
+- `memory/global/memory.jsonl` on disk is preserved, not cleared, and all entries come back as soon as you re-check it.
+
+It only controls global memory: session notes `memo_*` and logs under `memo/` still work, and saving/reading chat history is unrelated.
+
+It does not "remember automatically". There is no mechanism that distills conversations into long-term memory: writes have only two paths - the model calls `memory_add` when it judges something worth keeping long-term, or you type an entry in the Memory tab and click "Save to memory". What is written every turn is the session log (`memory.auto_log`), to `<workdir>/.wzxp/memo/<sid>.jsonl`; it does not enter global memory or `[GLOBAL MEMORY]`.
+
+### Query session log/notes on demand - `memory.on_demand` (on by default)
+
+"Query session log/notes on demand (not injected every turn; global memory is injected every turn)" in Settings. On by default, it only decides whether the three session-level sections `[SESSION PURPOSE]` / `[SESSION MEMO]` / `[SESSION LOG]` go into `messages[0]`: the log grows every turn and notes change as the conversation advances, so injecting them means "changes every turn"; the model calls `memo_list` when it needs them.
+
+Global memory `[GLOBAL MEMORY]` is unaffected by this switch and is injected every turn: it holds long-lived constraints like "who the user is and what they prefer", few entries, changing only on `memory_add` / delete - stable content like skills / MCP. The right way to save tokens is fewer memory entries, not disabling injection.
+
+Turning it off (`"on_demand": false`) appends the three session sections to the end of system every turn (notes at most 200 entries / 24000 chars, log the latest 24 entries trimmed to 320 chars each), so the model sees notes without querying. The cost: system changes every turn, the 64-token prefix cache mostly breaks and hit rate drops noticeably. `memory.auto_log` is independent of this switch and always writes the log; `memo_list` supports `kind=goal/note/log` and `limit` to see only the latest entries.
+
+If you customized `system` / `system_en` and wrote "see [SESSION MEMO]" in it, no manual edit is needed: the program detects these three old section names and automatically appends a fixed `[MEMORY LOOKUP]` note telling the model to use `memo_list` (and that `[GLOBAL MEMORY]` is still there); this note has no memory content and is unchanged per turn, so it does not affect caching.
+
+### Enable MCP - `mcp.enabled` (`.mcp.json`)
+
+Off by default (most fresh installs do not use MCP, and starting subprocesses slows launch). When off, all `mcp__*` tools disappear and no MCP servers start; servers configured in `.mcp.json` are still listed with status "Not started" - check the switch (or restart) to connect. There is no UI button to disable a single server - put its name from `.mcp.json` into the `mcp.disabled` array in the config file.
+
+About `env` in `.mcp.json`: these keys overlay, not replace - the program first inherits its own environment (`PATH`, `TEMP`, `SystemRoot`, etc.) then covers same-named keys with yours. So `command` can just be `node`, `python`, `npx`; conversely, do not expect an `env` entry to "clean" the program's environment.
+
+If a server fails to start, the MCP page's status line gives the reason with a Windows error code, e.g. `gitee: failed to start MCP server (error 87)` - 87 usually means an invalid environment block or launch arguments, 2 means the exe path was not found.
+
+---
+
+## 7. System prompt - `system`
+
+The paragraph placed first in every request. Good for:
+
+- role and tone ("you are my code assistant, answer in Chinese, no pleasantries")
+- output conventions ("show diffs for code changes, don't paste whole files")
+- work discipline ("read the file before changing it" / "don't ask me whether, just do it")
+
+Leave empty to use the built-in default prompt.
+
+Keep it to a few hundred characters. It is sent with every request, costing tokens and diluting the weight of the real task description. Another consequence of writing too much: when it conflicts with the built-in prompt, the model's behavior becomes erratic.
+
+The program also appends `[SYSTEM ENVIRONMENT]` (machine info probed at startup), `[WORKSPACE]`, the skill list and MCP tool list to the end of this message - these do not change within a session, so they do not affect prefix caching. Session notes, chat log and global memory are not here by default (see `memory.on_demand`); query with `memo_list` / `memory_list` when needed.
+
+---
+
+## 8. Other tabs
+
+| Tab | Purpose | What can be changed |
+| --- | --- | --- |
+| Appearance & Language | Four themes (graphite / sandstone / porcelain / midnight, default sandstone light) + font group + UI language | Clicking a theme card changes colors immediately and saves (`ui_theme`); the font group and language need "Save & Apply" - written to `ui_font` / `ui_font_size` / `mono_font` / `chat_font_size` / `ui_lang`. Language also decides whether the system prompt uses `system` or `system_en` |
+| Tools | Read-only diagnostics overview | Startup info, run status (which limits are on, context usage, fold count), system environment (cmd / cscript / PowerShell / bash / python / node availability), registered tools (those marked "read-only" still work in read-only mode) |
+| Skills | Enable / disable a single skill, preview its body, install from a folder / ZIP | "Enable/disable selected" is immediate but lasts only this run - to disable long-term put the skill name in the config's `skills.disabled` array |
+| Memory | Add/delete global memory and this session's notes (the three small lines at the top state "how generated / how injected": global memory every turn, session log/notes on demand) | Add/delete saves immediately; "log one entry per turn" (`memory.auto_log`, on by default) needs "Save & Apply"; when off only manual notes remain. The log is still written but not injected by default; the model queries with `memo_list` |
+| MCP | Per-server status (ready / load failed / not started), refresh, start all | Only these three actions on the page; a single server cannot be disabled here - put its name in config `mcp.disabled`. Tool names look like `mcp__<server>__<tool>` |
+| Scheduled tasks | Run a prompt or local command on schedule, results all into the same fixed "Scheduled tasks" session (off by default) | Add/edit/delete tasks, temporarily enable/disable, run now, "this turn only" switch. Saved to `<memory-root>/schedule.json`, effective only while WZXP runs (20 s polling), no system scheduler entry; runs in the background without switching sessions. See "Scheduled tasks" below |
+| Working directory | Change the directory for the current session only | Affects only this session, not the "Default working directory" above |
+
+### Scheduled tasks - `schedule.json`
+
+A small "run on time" scheduler. Off by default: unless "Enable scheduled tasks" at the top of the tab is checked, no task runs on time (tasks can still be edited and run manually). Only effective while the program is open - no Windows scheduled task is registered; on reopen only the most recent missed run is made up, multiple missed runs during shutdown are not all replayed (to avoid running ten times after one boot).
+
+The left side of the tab is the task list (name + frequency + status), the right side is the editor. Fields:
+
+| Field | Description |
+| --- | --- |
+| Name | Name shown in the list; if blank generated from frequency (e.g. "Daily 09:00") |
+| Type | AI prompt: at the time, send the body as a user message and the model works as usual; Local command: run this command line directly |
+| Repeat | Once / Daily / Weekdays (Mon-Fri) / Weekly (check days) / Interval (every N minutes from last run) |
+| Time | `HH:MM`, 24-hour. Not used by interval tasks |
+| Weekly | Only for "Weekly", `1-7` (1 = Monday), comma-separated, e.g. `1,3,5` |
+| Interval | Only for "Interval", minutes, positive integer |
+| Content | Prompt body / command line, multiple lines |
+| Last run | Read-only, shows time + success / failure reason |
+
+Results of both task types are written to the same fixed "Scheduled tasks" session - one entry in the sidebar with a fixed name (right-click rename is refused), so history is continuous and each run does not create a new chat:
+
+- It runs on a background thread: it does not switch the session you are viewing, does not occupy the main UI's "processing" state, and does not stream text into the chat. You carry on as normal; when it finishes the timestamp and turn count of that sidebar session update themselves.
+- Local command: 120 s timeout by default, output truncated over 20,000 chars, stderr included; the "working directory" is that session's own.
+- AI prompt: it uses that session's own agent, same tools and limits as a manual message. If no API Key is available, or that session already has a turn running (including one you just sent), this run is skipped and not marked as run - the next 20 s tick retries.
+- Approval is auto-allowed: unattended, an "approval needed" dialog would hang the run forever, so write tools are not asked in that turn (manual chats still ask).
+- On failure a line "[Scheduled task failed] ..." is left in that session - no need to dig through logs.
+
+The "Prompt tasks carry only this turn (don't include the session's history)" checkbox under the master switch at the top controls context:
+
+- Unchecked (default): each time, the model sees the whole chat of that session from the start - every previous question, answer and tool result is in the prompt. Benefit: continuity between tasks ("continue the last report"); cost: context and cost grow linearly with turns - a task every 2 minutes will reach 80% of the window after most of a day and start folding early content.
+- Checked: each time only `system + this prompt` is sent, none of the previous dozens of turns. Good for independent, repeated tasks ("check free disk space and tell me", "announce the current time") - constant context, no cross-contamination, no folding from accumulated window use.
+- Records stay in the session as usual: after a run this turn's question and answer are appended to the existing history, so the sidebar turn count, context usage and `messages.jsonl` are still one complete line - only the model could not see the earlier part in that turn. Your own manual messages in this session are unaffected and still carry full context.
+- Local command tasks are unaffected by this switch (they never go through the model).
+- The choice is stored in `schedule.json` as `solo` (written only when checked, absent by default), effective immediately and kept after restart.
+
+"Run now": both types really run once, through exactly the same path as a scheduled trigger (prompt tasks therefore run in the background and Settings stays usable), with results written to that session. Below the button it only replies "submitted" or the reason it did not run (e.g. "this task is disabled").
+
+Task records are in `<memory-root>/schedule.json` (alongside `sessions/` and `global/`, by default the memory dir in the config). Besides the task array it has a `session_id` - the session results are always written to; if you delete that session, the next task creates a new one also named "Scheduled tasks". With "this turn only" checked it also has `"solo": true`. Deleting this file clears all tasks (the session itself stays); a broken JSON only reports a line in the status bar and does not affect the rest of the program.
+
+### UI language - `ui_lang`
+
+The "Language" drop-down on the right of the "Appearance & Language" tab, three choices:
+
+| Choice | Effect | Config file |
+| --- | --- | --- |
+| Auto (follow system) | Chinese if the system display language is Chinese, otherwise English | `ui_lang` not written (key removed) |
+| Chinese | Fixed Chinese | `"ui_lang": "zh"` |
+| English | Fixed English | `"ui_lang": "en"` |
+
+Changes visible text: buttons, labels, hints, menus, dialogs. Tool descriptions and content already written into conversations are untouched (the former are tool definitions sent to the model, the latter is data already on disk).
+
+The system prompt switches with the language: Chinese stored in `system`, English in `system_en`, neither overwrites the other; an empty slot uses that language's built-in default. On startup one is chosen by `ui_lang`, and after switching the language it is pushed to all sessions' agents immediately - what you see in the UI and what the model receives are always the same copy. Next to "System prompt" in Settings there is "Restore default" (fills the built-in default for the current language) and a label "editing Chinese / English prompt"; editing the prompt then switching language in the same window keeps both drafts.
+
+How it takes effect: after "Save & Apply" the main UI changes text immediately; the currently open Settings window took its text at creation and does not re-lay-out in place - close and reopen for the new language (the bottom status line says so). A normal window close saves once more using the current runtime language, so it is not overwritten by the old startup config.
+
+Language switching also carries two things: the five presets of the top "Purpose" drop-down (Chinese "General chat" <-> English `General chat`) and the display of the selected purpose - what is stored is the original text chosen at the time; after switching it is matched to the same item by a Chinese/English table, and unrecognized (custom) text is shown as-is without rewriting storage.
+
+> The Memory tab's switches only control global memory (`memory_add` / `memory_list` and the `[GLOBAL MEMORY]` injected every turn). Saving/reading chat history is unrelated: with memory off, old chats in the sidebar still load and new chats still save.
+
+> In English mode a few advanced pages (the Tools diagnostics panel, entry descriptions in the Skills / Memory / MCP lists) are still in the original Chinese - those are diagnostic strings assembled from runtime data, not UI labels.
+
+> The first stop for troubleshooting is the Tools page: a line "Limits steps/time/tokens/..." shows directly which gates are off, and "Context window x / usable y / used z (n%)" shows whether the window is nearly full.
+
+### Last selected session - `last_session`
+
+A key maintained by the program itself, not a setting, with no UI switch:
+
+```json
+"last_session": "20261106-150657-0363"
+```
+
+- When written: clicking a session in the sidebar, clicking "+ New chat", or deleting the current session (records the next one) - each writes once.
+- When read: at startup `RestoreSessions` prefers it; the sidebar highlight and chat area both stay on it instead of blindly jumping to the newest.
+- If invalid: the ID's folder does not exist (session deleted, different machine, old config without the key) -> falls back to "the newest one", no error and no clearing of the session list. Delete this line to return to the default behavior.
+- An empty string equals unset: saving removes the key.
+
+---
+
+## 9. Common combinations
+
+| Goal | How to set |
+| --- | --- |
+| Just chat, no file changes | Turn on read-only mode; keep approval on |
+| Let it work without constant prompts | Turn on auto approve, make sure read-only is off, point the work dir at the project |
+| Big refactor / batch job | Max steps 150, wall seconds 1800, token budget 90 |
+| Control cost | Turn token limit 40000 (max 40k per turn), conversation token cap 200000 |
+| Model keeps rereading the same file | Stale result limit to 3, repeat call limit to 5 |
+| Model keeps saying "let me ask you first" | Put in the system prompt: "do not ask, just execute; if ambiguous pick the most reasonable option and explain" |
+| New Key but constant 401 | Check "Clear saved Key" -> Save -> re-enter Key -> Save again; if the config came from another machine, clear first then fill |
+
+---
+
+## 10. Troubleshooting
+
+Values did not change after saving?
+You entered 0 or left it blank. Both mean "unchanged"; the UI shows the currently effective value again.
+
+Changed max steps but it stops after a few turns?
+Check in order: (1) is "Enable limits" off (off means unlimited, so no early stop); (2) the real block reason is in the chat message - "steps used up" vs "same call blocked" vs "stalled"; (3) wall seconds default to 1800, so very long tasks may still hit time first - raise it.
+
+Nothing works in read-only mode?
+By design: `shell`, `write_file`, `python`, `node` are all off the whitelist. Turn off read-only to run commands.
+
+Chat gets dumber and starts repeating itself?
+The context window is too small, or the model's own window is small, so early messages were folded. Enlarge "Context window", or start a new chat and put the conclusions in the system prompt.
+
+Sidebar "Context xx%" is high and does not drop after folding?
+Percentage = current context / usable window. Folding only retires history, not two fixed costs: the system prompt and tool definitions. If those two take most of the window, the ratio naturally stays high - what you need is a larger "Context window" (enter the model's real value, don't underestimate) or fewer enabled MCP servers / skills.
+
+That percentage is the server-reported prompt_tokens: the program uses it to calibrate the local estimate so "folding and the bar use the same ruler", so it always drops after folding. If it drops then bounces back, usually the server is already over the configured window.
+
+Sidebar "Usage xx%" stays at 0%?
+Either the conversation token cap is still huge (e.g. 10 million) or this chat really has not spent much. For a meaningful ratio set a realistic value like 200k. Usage and context are recomputed at startup, on session switch and on clear - no need to wait for the next turn.
+
+Key error after switching engines?
+Each engine stores its Key separately. Switching to an engine with no Key leaves the box blank - fill it once for that engine.
+
+Save reports failure?
+Usually the config file is not writable (read-only, locked, no permission on the path). The message includes the specific error; check permissions on the folder holding the config (`wzxp.json`, old name `wzx.json`).

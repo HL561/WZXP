@@ -1,0 +1,2383 @@
+unit wxagent;
+{ 多轮 tools 循环。
+  每个会话一个 Agent，持有自己的历史；Provider / Registry 全局共享。
+  事件（Event）供界面实时消费，kind 与原版对齐。 }
+
+{$mode objfpc}{$H+}{$codepage utf8}
+{$warn 4104 off}{$warn 4105 off}
+
+interface
+
+uses
+  SysUtils, Classes, SyncObjs, fpjson, wxtypes, wxutil, wxjson, wxprovider,
+  wxtools, wxguard, wxcontext, wxmemo, wxi18n;
+
+const
+  evTurnStarted  = 'turn_started';
+  evTurnDone     = 'turn_done';
+  { 对话进行中用户插的话。界面收到后单独插一个用户气泡 }
+  evInterject    = 'interject';
+  evNotice       = 'notice';
+  evErr          = 'err';
+  evUsage        = 'usage';
+  evContext      = 'context';
+  evToolDispatch = 'tool_dispatch';
+  evToolResult   = 'tool_result';
+  { 模型压缩折叠完成后，把摘要正文丢给界面（显示成一块可展开的折叠条） }
+  evFold         = 'fold';
+
+type
+  { 工具卡片信息 }
+  TWireTool = record
+    ID: string;
+    Name: string;
+    Args: string;
+    Output: string;
+    Err: string;
+    ReadOnly: Boolean;
+    { 工具实际执行耗时（毫秒），由 Agent 在 FTools.Execute 前后实测；
+      界面用它累计「工具用时」，不含审批弹窗等待。 }
+    ElapsedMs: Integer;
+  end;
+
+  TWxEvent = record
+    Kind: string;
+    Text: string;
+    Reasoning: string;
+    HasTool: Boolean;
+    Tool: TWireTool;
+    HasUsage: Boolean;
+    Usage: TUsage;
+    HasCtx: Boolean;
+    Ctx: TContextStats;
+    Err: string;
+  end;
+
+  { 回放历史用的精简消息 }
+  TChatItem = record
+    Role: string;
+    Content: string;
+    Fold: Boolean;    // 真 = 历史摘要（早期对话被折叠后的占位）
+  end;
+  TChatItemArr = array of TChatItem;
+
+  TWxEmit = procedure(const Ev: TWxEvent) of object;
+  TCtxFn = function: string of object;
+  TMsgsProc = procedure(const id: string; const msgs: TMessageArr) of object;
+
+  { 工具审批。回调在**工作线程**里被调（不是主线程），实现方要自己 Synchronize
+    回主线程弹对话框 —— 否则 LCL 会在非主线程里建窗口，直接崩。 }
+  TApproveDecision = (adAllow, adAllowAll, adDeny);
+  TApproveFn = function(const toolName, argsJSON: string): TApproveDecision of object;
+
+  TAgent = class
+  private
+    FProv: TProvider;
+    FTools: TRegistry;
+    FMu: SyncObjs.TCriticalSection;
+
+    FMsgs: TMessageArr;
+    FSystem: string;
+    FUsage: TUsage;
+    FTitle: string;
+    FCreated: TDateTime;
+    FUpdated: TDateTime;
+
+    // ---- 上下文窗口 ----
+    FContextWindow: Integer;
+    FUsedTokens: Integer;
+    FFoldedCount: Integer;
+    FFoldTimes: Integer;
+    FTrimmedCount: Integer;
+    FTrimNotices: Integer;
+    { 本地 EstimateTokens 和服务端分词器不是一个尺子（中文正文实测差 1.5~2 倍）。
+      如果折叠按本地估算算、进度条却显示服务端 prompt_tokens，就会出现
+      「明明折叠了，比例就是不掉」：两个数根本不在同一量级。这里按最近一次
+      响应的实际用量算一个校准系数，估算 / 折叠 / 显示统一用它换算。 }
+    FCalib: Double;
+    { 上一次真正发出去的请求体（折叠之后）的估算值，用来算校准系数 }
+    FLastEst: Integer;
+    { 折叠方式：本地摘要 / 先让模型压缩再一次性折叠（见 wxcontext.TFoldMode）。
+      FFoldPct 是一次性折叠掉的比例（百分比）。 }
+    FFoldMode: TFoldMode;
+    FFoldPct: Integer;
+
+    // ---- 防死循环 ----
+    FGuardCfg: TGuardConfig;
+    FRunMu: SyncObjs.TCriticalSection;
+    FRunning: Boolean;
+    FCancelling: Boolean;
+    { 插话队列：界面线程随时写，Run 线程在每一步开头取。
+      不能复用 FMu —— 一轮全程被 Run 持着，界面插话会直接卡死。 }
+    FInterjectMu: SyncObjs.TCriticalSection;
+    FInterjects: TStringList;
+
+    FMemo: TMemoStore;
+    { 每轮结束自动往本会话摘要里追加一行「问了什么 / 答了什么」。
+      默认开：重启或上下文折叠后，模型能靠它回忆起之前聊到哪；
+      不想要可以在「记忆」页关掉。 }
+    FAutoLog: Boolean;
+    { 本轮自动流水：提问进来先写一条，模型吐字过程中节流更新同一条，
+      收尾再定稿。FLiveLogIndex=-1 表示本轮没开（关掉了或写失败）。 }
+    FLiveLogIndex: Integer;
+    FLiveLogQuestion: string;
+    FLiveAnswer: string;
+    FLiveLogMemoRoot: string;
+    FLiveLogStamp: TDateTime;
+    FLiveLogChars: Integer;
+    { false（按需模式）= 不把 FMemo.Prompt（SESSION PURPOSE / MEMO / LOG）
+      拼进 messages[0]。AutoLog 仍照常写盘，模型需要时用 memo_list 查。
+      关掉这个注入才能让 system 逐轮字节一致，前缀缓存不被每轮流水打断。
+      全局记忆不在这里拼 —— 它由 THub.CtxPromptFor 每轮无条件注入。 }
+    FMemoPromptInject: Boolean;
+    { ---- 工具审批 ----
+      只读工具（读文件、列目录、查记忆…）永远直接放行；会改系统的（shell / write_file /
+      MCP 写操作）在执行前过一道确认。三种状态：
+        ApprovalOn=False     → 功能关掉，谁都不问（老版本行为）
+        ApprovalOn + Auto    → 不问，直接执行
+        ApprovalOn + 非 Auto → 调 FApproveFn 问用户（可以选「本会话一律允许」）
+    }
+    FApprovalOn: Boolean;
+    FAutoApprove: Boolean;
+    FApproveAll: Boolean;      // 本会话点过「一律允许」
+    FApproveFn: TApproveFn;
+    FCtxFn: TCtxFn;
+    FPersist: TMsgsProc;
+    FArchive: TMsgsProc;
+    FEmit: TWxEmit;
+    { 本轮是否已经收过尾。正常结束、软着陆、中止、出错这四条路都要从这里过一遍，
+      保证 evTurnDone 有且只有一次 —— 界面靠它把「停止」按钮复位、把输入框解锁；
+      少发一次就会一直停在运行中（网络错误那条路以前正是这样）。 }
+    FTurnDone: Boolean;
+    FID: string;
+
+    { 读侧快照。Run 全程持着 FMu（一轮可能几分钟），界面线程若跟着 Enter
+      就会一直等到整轮结束 —— 打开设置窗口时 StateSnapshot 要读 ContextStats，
+      表现就是「任务进行中点侧边按钮，整个界面卡死」。
+      所以读方法改用 TryEnter：拿不到锁就给上一份快照，绝不阻塞界面。 }
+    FSnapTitle: string;
+    FSnapTurns: Integer;
+    FSnapUsage: TUsage;
+    FSnapCtx: TContextStats;
+    FSnapUpdated: TDateTime;
+    FSnapMsgs: Integer;
+    { History 的上一次结果：TryEnter 失败时拿它顶一下（只供显示） }
+    FSnapChat: TChatItemArr;
+    { 无人值守模式：定时任务在后台跑这一轮时置上。审批一律放行、不弹框 ——
+      没人看着屏幕，弹出「需要确认」等于把这一轮永久挂起。 }
+    FSilent: Boolean;
+    { 「只带本轮」（定时任务用）：这一轮只把 system + 本条提问发出去，会话历史
+      先摘下来、跑完再拼回去（见 Run 里的 soloOld 与 MergeSoloHistoryLocked）。
+      记录不丢，只是模型看不到之前的轮次。 }
+    FSoloTurn: Boolean;
+
+    { 写侧延迟槽。上面那段说的是读；写也一样：Run 全程持着 FMu，
+      设置窗口按「保存并应用」时 Apply 会挨个调 SetContextWindow /
+      SetGuardConfig / SetSystem，这些方法若跟着 Enter，主线程就被整轮
+      任务钉住 —— 更糟的是 agent 此刻可能正等审批（Synchronize 回主线程），
+      两边互等就是真死锁：界面不动，点停止也没反应。
+      所以写方法也改 TryEnter，拿不到锁就先记在这儿，下一轮开始（以及
+      每一步开始）由 ConsumePending 合并进去。 }
+    FPendMu: SyncObjs.TCriticalSection;
+    FPendGuardSet: Boolean;
+    FPendGuard: TGuardConfig;
+    FPendWinSet: Boolean;
+    FPendWin: Integer;
+    FPendSysSet: Boolean;
+    FPendSys: string;
+    FPendMemoSet: Boolean;
+    FPendMemoNew: TMemoStore;
+    FPendFoldSet: Boolean;
+    FPendFoldMode: TFoldMode;
+    FPendFoldPct: Integer;
+
+    { 必须在持着 FMu 的时候调 }
+    procedure ConsumePending;
+    { 在持 FMu 的 Run 线程里调：把界面插的话接进本轮消息、发事件、落盘 }
+    procedure ConsumeInterjectsLocked(soloOn: Boolean);
+    procedure SetSystemLocked(const s: string);
+    procedure SnapLocked;
+    function SnapshotLocked: TMessageArr;
+    { 本轮最后一条有内容的助手回复，自动流水用（以工具调用收尾时可能为空） }
+    function LastAnswerLocked: string;
+    { 自动流水过程中落盘（都在持 FMu 的 Run 线程里调） }
+    procedure LiveLogBegin(const q: string);
+    procedure LiveLogFeed(const s: string);
+    procedure LiveLogEnd;
+    { 回合进行中的消息落盘。soloOn 时内存里是裁过的历史，交给 finally 合并后写 }
+    procedure PersistStepLocked(soloOn: Boolean);
+    procedure RefreshSystemLocked;
+    procedure ProvEmit(const kind, text: string);
+    function ShouldCancel: Boolean;
+    { 对话任务进行中的请求：网络错误按配置自动等待并重发「继续」。
+      只包 Run 主循环那一次 Chat，不碰压缩折叠 / 软着陆 / 余额 / 模型列表。
+      返回 True 表示拿到可用 res；返回 False 时 errText 已设好且事件已发。 }
+    function ChatWithNetRetry(defs: TJSONArray; out res: TProviderResult;
+      out errText: string): Boolean;
+    procedure SendEvent(const Ev: TWxEvent);
+    { 幂等收尾：本轮第一次调才真的发 evTurnDone }
+    procedure SendTurnDone;
+    procedure EmitCtxOf(const st: TContextStats);
+    function ContextStatsLocked: TContextStats;
+    { 本地估算 → 真实 token 的换算（乘校准系数） }
+    function PTok(n: Integer): Integer;
+    function EstimateAllLocked(toolTokens: Integer): Integer;
+    function PreflightLocked(toolTokens: Integer): TStrArr;
+    function HardTrimLocked(toolTokens, limit: Integer;
+      out dropped, before, after: Integer): Boolean;
+    { floorTok：上一轮服务端报的实际 prompt（下限）。估算偏低时按它判阈值，
+      折叠后的余量自然就落在真实尺度上。 }
+    function CompactLocked(toolTokens, floorTok: Integer;
+      out dropped, before, after: Integer): Boolean;
+    { 模型压缩折叠：先把要折掉的那段交给模型汇总，拿到摘要后再一次性折掉
+      FFoldPct。失败（没网 / 模型没吐字 / 用户点了停止）返回 False，调用方
+      回落到本地的 CompactLocked —— 窗口该保还是要保。 }
+    function CompactByModelLocked(toolTokens, floorTok: Integer;
+      out dropped, before, after: Integer; out err: string): Boolean;
+    { 摘要请求的流式回调：只放行 notice（TLS 桥之类的提示），正文一律丢掉 ——
+      摘要是一次内部工序，逐字灌进当前气泡会把正常回答搅乱。 }
+    procedure SilentEmit(const kind, text: string);
+    procedure RestoreFoldStatsLocked;
+    { 「只带本轮」收尾：把这一轮新产生的消息接回原来那段历史后面（system /
+      旧历史 / 本轮）。顺序靠 firstNew 区分，因为 system 始终在 [0]。 }
+    procedure MergeSoloHistoryLocked(const old: TMessageArr);
+    procedure SoftLandLocked(const reason, reasonEn: string);
+    procedure EmitStop;
+  public
+    constructor Create(p: TProvider; t: TRegistry; const systemText: string;
+      const cfg: TGuardConfig);
+    destructor Destroy; override;
+
+    property ID: string read FID write FID;
+    property Memo: TMemoStore read FMemo;
+    property Tools: TRegistry read FTools;
+    property Prov: TProvider read FProv;
+
+    procedure SetArchive(fn: TMsgsProc);
+    procedure SetContextFn(fn: TCtxFn);
+    procedure SetPersist(fn: TMsgsProc);
+    { 换摘要存储。返回 False 表示 agent 正在跑（拿不到锁），已记在待应用槽里，
+      旧对象得等 ConsumePending 时由 agent 释放，调用方不要自己 Free。 }
+    function SetMemo(m: TMemoStore): Boolean;
+    { 自动记录每轮对话流水（默认开，可在「记忆」页关掉） }
+    procedure SetAutoLog(b: Boolean);
+    function AutoLog: Boolean;
+    { 是否每轮把会话摘要 / 流水注入 system。Hub 按 memory.on_demand 设置。 }
+    procedure SetMemoPromptInject(b: Boolean);
+    function MemoPromptInject: Boolean;
+    { 工具审批：on_ = 是否启用；auto_ = 自动批准（不弹框） }
+    procedure SetApproval(on_, auto_: Boolean);
+    procedure SetApproveFn(fn: TApproveFn);
+    { 无人值守：置上之后这一轮的工具审批直接放行、不弹框。只给「定时任务」
+      后台跑用 —— 那时没有人在屏幕前，弹出来的确认框会一直挂着。 }
+    procedure SetSilent(b: Boolean);
+    { 只影响「下一轮怎么拼上下文」：True = 不把会话历史发出去（定时任务用）。
+      历史本身照旧保留并追加，只是这一轮模型看不到 —— 跑完再拼回去。 }
+    procedure SetSolo(b: Boolean);
+    { 清掉「本会话一律允许」：改审批设置、切会话时调 }
+    procedure ResetApproveAll;
+    function ApprovalOn: Boolean;
+    function Purpose: string;
+    procedure Restore(const msgs: TMessageArr);
+    procedure SetSystem(const s: string);
+    procedure SetGuardConfig(const cfg: TGuardConfig);
+    function GuardConfig: TGuardConfig;
+    procedure SetContextWindow(n: Integer);
+    { 折叠方式：modeKey 是配置里的字符串（'local' / 'model'），pct 是
+      一次性折叠的比例（百分比，20~80，<=0 用默认 50）。 }
+    procedure SetFoldPolicy(const modeKey: string; pct: Integer);
+    function FoldModeNow: TFoldMode;
+    function FoldPctNow: Integer;
+    procedure Clear;
+    { 把当前消息立即落盘。正常回合由 Run 的 finally 负责保存，但「命令类定时任务」
+      这类不经过模型的路径写完历史后得自己叫一次 —— 否则重启就丢。 }
+    procedure PersistNow;
+    function History: TChatItemArr;
+    procedure Meta(out title: string; out turns: Integer; out usage: TUsage);
+    function UpdatedAt: TDateTime;
+    function ContextStats: TContextStats;
+    function MessageCount: Integer;
+    function Snapshot: TMessageArr;
+    { 本会话累计 token（重启后从 session.json 恢复，侧栏进度条要用） }
+    function UsageTotal: Integer;
+    procedure SetUsageTotal(n: Integer);
+    { 完整用量快照 / 恢复：缓存命中数也要落盘，否则重启后侧栏又变回「未提供」 }
+    function UsageSnapshot: TUsage;
+    procedure SetUsage(const u: TUsage);
+
+    function Stop: Boolean;
+    function Running: Boolean;
+    function Stopped: Boolean;
+
+    { 对话任务进行中插话。返回 False = 这一轮已经结束（调用方按普通新消息处理） }
+    function Interject(const text: string): Boolean;
+    { 取走没来得及在当前轮消费的插话，交给界面续成下一轮 }
+    function TakeInterjects(out texts: TStrArr): Boolean;
+
+    procedure Run(const userText: string; Emit: TWxEmit);
+  end;
+
+function MakeTitle(const text: string): string;
+function EmptyEvent(const kind: string): TWxEvent;
+function EventNotice(const text: string): TWxEvent;
+function EventErr(const text: string): TWxEvent;
+function SliceMsgs(const a: TMessageArr; from_, to_: Integer): TMessageArr;
+function ConcatMsgs(const a, b: TMessageArr): TMessageArr;
+
+implementation
+
+{ 工具执行耗时：直接绑 kernel32，跟 wxui 里那份各编各的，避免为计时引 Windows 单元 }
+function AgentTickCount: DWORD; stdcall; external 'kernel32' name 'GetTickCount';
+
+function MakeTitle(const text: string): string;
+var
+  t: string;
+  n: Integer;
+begin
+  t := TrimU(ReplaceStr(text, #10, ' '));
+  n := UTF8Len(t);
+  // 按字符数截断（ClipRunes 自己会补省略号，别再加一个）
+  if n > 22 then
+    Result := ClipRunes(t, 22)
+  else
+    Result := t;
+end;
+
+function EmptyEvent(const kind: string): TWxEvent;
+begin
+  Result.Kind := kind;
+  Result.Text := '';
+  Result.Reasoning := '';
+  Result.HasTool := False;
+  Result.Tool.ID := '';
+  Result.Tool.Name := '';
+  Result.Tool.Args := '';
+  Result.Tool.Output := '';
+  Result.Tool.Err := '';
+  Result.Tool.ReadOnly := False;
+  Result.Tool.ElapsedMs := 0;
+  Result.HasUsage := False;
+  Result.Usage := EmptyUsage;
+  Result.HasCtx := False;
+  Result.Ctx.Window := 0;
+  Result.Ctx.Usable := 0;
+  Result.Ctx.Reserve := 0;
+  Result.Ctx.Used := 0;
+  Result.Ctx.Messages := 0;
+  Result.Ctx.Folded := 0;
+  Result.Ctx.Folds := 0;
+  Result.Ctx.Trimmed := 0;
+  Result.Ctx.Percent := 0;
+  Result.Err := '';
+end;
+
+function EventNotice(const text: string): TWxEvent;
+begin
+  Result := EmptyEvent(evNotice);
+  Result.Text := text;
+end;
+
+function EventErr(const text: string): TWxEvent;
+begin
+  Result := EmptyEvent(evErr);
+  Result.Err := text;
+end;
+
+function SliceMsgs(const a: TMessageArr; from_, to_: Integer): TMessageArr;
+var
+  i, n: Integer;
+begin
+  n := to_ - from_;
+  if n <= 0 then
+    Exit(nil);
+  SetLength(Result, n);
+  for i := 0 to n - 1 do
+    Result[i] := a[from_ + i];
+end;
+
+function ConcatMsgs(const a, b: TMessageArr): TMessageArr;
+var
+  i, na: Integer;
+begin
+  na := Length(a);
+  SetLength(Result, na + Length(b));
+  for i := 0 to na - 1 do
+    Result[i] := a[i];
+  for i := 0 to Length(b) - 1 do
+    Result[na + i] := b[i];
+end;
+
+{ =========================================================
+   构造 / 生命周期
+  ========================================================= }
+
+constructor TAgent.Create(p: TProvider; t: TRegistry; const systemText: string;
+  const cfg: TGuardConfig);
+begin
+  inherited Create;
+  FProv := p;
+  FTools := t;
+  FSystem := systemText;
+  FGuardCfg := SanitizeGuard(cfg);
+  FCreated := Now;
+  FUpdated := FCreated;
+  FMu := SyncObjs.TCriticalSection.Create;
+  FRunMu := SyncObjs.TCriticalSection.Create;
+  FInterjectMu := SyncObjs.TCriticalSection.Create;
+  FInterjects := TStringList.Create;
+  FPendMu := SyncObjs.TCriticalSection.Create;
+  FRunning := False;
+  FCancelling := False;
+  FSilent := False;
+  FSoloTurn := False;
+  FCalib := 1.0;
+  FLastEst := 0;
+  { 默认本地摘要：不额外发请求、不花钱。Hub 按配置覆盖（fold_mode=model）。 }
+  FFoldMode := fmLocal;
+  FFoldPct := ctxFoldPctDef;
+  FUsage := EmptyUsage;
+  FSnapUsage := EmptyUsage;
+  SetLength(FMsgs, 0);
+  FAutoLog := True;
+  FLiveLogIndex := -1;
+  FLiveLogQuestion := '';
+  FLiveAnswer := '';
+  FLiveLogMemoRoot := '';
+  FLiveLogStamp := 0;
+  FLiveLogChars := 0;
+  { Hub 会在 AttachSessionLocked 里按配置覆盖；这里先给旧行为兜底，
+    免得无界面直接构造 agent 的测试/工具突然少了上下文。 }
+  FMemoPromptInject := True;
+  if p <> nil then
+    FContextWindow := p.ContextWindow;
+  if systemText <> '' then
+    AddMessage(FMsgs, NewMessage(RoleSystem, systemText));
+end;
+
+destructor TAgent.Destroy;
+begin
+  // 排队中的摘要存储没人领了，归自己清掉（正常路径下由 ConsumePending 换走）
+  if FPendMemoNew <> nil then
+  begin
+    FPendMemoNew.Free;
+    FPendMemoNew := nil;
+  end;
+  FPendMu.Free;
+  FInterjects.Free;
+  FInterjectMu.Free;
+  FMu.Free;
+  FRunMu.Free;
+  inherited Destroy;
+end;
+
+procedure TAgent.SetArchive(fn: TMsgsProc);
+begin
+  FMu.Enter;
+  try
+    FArchive := fn;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SetContextFn(fn: TCtxFn);
+begin
+  FMu.Enter;
+  try
+    FCtxFn := fn;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SetPersist(fn: TMsgsProc);
+begin
+  FMu.Enter;
+  try
+    FPersist := fn;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.SetMemo(m: TMemoStore): Boolean;
+begin
+  Result := False;
+  if not FMu.TryEnter then
+  begin
+    // 任务正在跑：先记着，等这一轮结束再换
+    FPendMu.Enter;
+    try
+      if FPendMemoNew <> nil then
+        // 运行中连着改两次目录：前一个还没被用上就作废了，TSession 也已经指向
+        // 后一个，这里 Free 不会留下悬空指针
+        FPendMemoNew.Free;
+      FPendMemoNew := m;
+      FPendMemoSet := True;
+    finally
+      FPendMu.Leave;
+    end;
+    Exit;
+  end;
+  try
+    FMemo := m;
+    RefreshSystemLocked;
+    Result := True;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SetAutoLog(b: Boolean);
+begin
+  FAutoLog := b;
+end;
+
+function TAgent.AutoLog: Boolean;
+begin
+  Result := FAutoLog;
+end;
+
+procedure TAgent.SetMemoPromptInject(b: Boolean);
+begin
+  FMemoPromptInject := b;
+end;
+
+function TAgent.MemoPromptInject: Boolean;
+begin
+  Result := FMemoPromptInject;
+end;
+
+procedure TAgent.SetApproval(on_, auto_: Boolean);
+begin
+  if (FApprovalOn <> on_) or (FAutoApprove <> auto_) then
+    FApproveAll := False;      // 改了设置就别再沿用上一次的「一律允许」
+  FApprovalOn := on_;
+  FAutoApprove := auto_;
+end;
+
+procedure TAgent.SetApproveFn(fn: TApproveFn);
+begin
+  FApproveFn := fn;
+end;
+
+procedure TAgent.SetSilent(b: Boolean);
+begin
+  FSilent := b;
+end;
+
+procedure TAgent.SetSolo(b: Boolean);
+begin
+  FSoloTurn := b;
+end;
+
+procedure TAgent.ResetApproveAll;
+begin
+  FApproveAll := False;
+end;
+
+function TAgent.ApprovalOn: Boolean;
+begin
+  Result := FApprovalOn;
+end;
+
+function TAgent.Purpose: string;
+var
+  m: TMemoStore;
+begin
+  FMu.Enter;
+  try
+    m := FMemo;
+  finally
+    FMu.Leave;
+  end;
+  if m = nil then
+    Result := ''
+  else
+    Result := m.Purpose;
+end;
+
+procedure TAgent.Restore(const msgs: TMessageArr);
+var
+  i, n: Integer;
+  tmp: TMessageArr;
+begin
+  FMu.Enter;
+  try
+    if Length(msgs) = 0 then
+      Exit;
+    FMsgs := Copy(msgs, 0, Length(msgs));
+    if FSystem <> '' then
+    begin
+      if (Length(FMsgs) > 0) and (FMsgs[0].Role = RoleSystem) then
+        FMsgs[0].Content := FSystem
+      else
+      begin
+        SetLength(tmp, Length(FMsgs) + 1);
+        tmp[0] := NewMessage(RoleSystem, FSystem);
+        for i := 0 to High(FMsgs) do
+          tmp[i + 1] := FMsgs[i];
+        FMsgs := tmp;
+      end;
+    end;
+    for i := 0 to High(FMsgs) do
+      if (FMsgs[i].Role = RoleUser) and (FTitle = '') and
+        (not IsFoldSummary(FMsgs[i].Content)) then
+        FTitle := MakeTitle(FMsgs[i].Content);
+    n := 0;
+    RestoreFoldStatsLocked;
+    { 重启 / 切会话回来时把上下文占用算出来。以前这里不重算，侧栏就是
+      「上下文 0%、0 tok」，看着像没恢复历史，其实消息都在。 }
+    FUsedTokens := EstimateAllLocked(0);
+    FLastEst := FUsedTokens;
+    { 老版本没存累计用量（session.json 里没有 tokens 键）。这时拿当前上下文规模
+      当个下限，总比显示「用量 0%」强；Hub 随后会用存下来的真实值覆盖它。 }
+    if FUsage.TotalTokens <= 0 then
+    begin
+      FUsage.TotalTokens := FUsedTokens;
+      FSnapUsage := FUsage;
+    end;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.SnapshotLocked: TMessageArr;
+begin
+  Result := Copy(FMsgs, 0, Length(FMsgs));
+end;
+
+procedure TAgent.MergeSoloHistoryLocked(const old: TMessageArr);
+var
+  merged: TMessageArr;
+  i, n, firstNew: Integer;
+begin
+  firstNew := 0;
+  if (Length(FMsgs) > 0) and (FMsgs[0].Role = RoleSystem) then
+    firstNew := 1;
+  SetLength(merged, firstNew + Length(old) + (Length(FMsgs) - firstNew));
+  n := 0;
+  for i := 0 to firstNew - 1 do
+  begin
+    merged[n] := FMsgs[i];
+    Inc(n);
+  end;
+  for i := 0 to High(old) do
+  begin
+    merged[n] := old[i];
+    Inc(n);
+  end;
+  for i := firstNew to High(FMsgs) do
+  begin
+    merged[n] := FMsgs[i];
+    Inc(n);
+  end;
+  FMsgs := merged;
+  { 长度变了：折叠计数与会话占用都得重算，否则侧栏 / 折叠阈值还按「只有本轮」
+    那个小数字算，等于把一次长会话当成刚开的新会话。 }
+  RestoreFoldStatsLocked;
+  FUsedTokens := EstimateAllLocked(0);
+  FLastEst := FUsedTokens;
+  FUpdated := Now;
+end;
+
+function TAgent.LastAnswerLocked: string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := High(FMsgs) downto 0 do
+    if (FMsgs[i].Role = RoleAssistant) and (TrimU(FMsgs[i].Content) <> '') then
+      Exit(FMsgs[i].Content);
+end;
+
+procedure TAgent.LiveLogBegin(const q: string);
+var
+  idx: Integer;
+begin
+  FLiveLogIndex := -1;
+  FLiveLogQuestion := q;
+  FLiveAnswer := '';
+  FLiveLogStamp := Now;
+  FLiveLogChars := 0;
+  if (not FAutoLog) or (FMemo = nil) then
+    Exit;
+  { 运行途中换过记忆目录时，旧条目留在旧文件里，别错写到新目录的同号条目上 }
+  FLiveLogMemoRoot := FMemo.Root;
+  if FMemo.AddLogEntry('问：' + q + ' ｜ 答：', idx) then
+    FLiveLogIndex := idx;
+end;
+
+procedure TAgent.LiveLogFeed(const s: string);
+var
+  full: string;
+begin
+  if s = '' then
+    Exit;
+  FLiveAnswer := FLiveAnswer + s;
+  Inc(FLiveLogChars, UTF8Len(s));
+  if FLiveLogIndex < 0 then
+    Exit;
+  { 每来一段就整份重写太费盘：攒够 120 字或过了 1 秒再刷一次。
+    磁盘上始终有当前这一条，只是不一定逐字同步。 }
+  if (FLiveLogChars < 120) and ((Now - FLiveLogStamp) < 1 / 86400) then
+    Exit;
+  if (FMemo = nil) or (FMemo.Root <> FLiveLogMemoRoot) then
+    Exit;
+  full := '问：' + FLiveLogQuestion + ' ｜ 答：' + MemoClip(FLiveAnswer, 200);
+  FMemo.UpdateLogEntry(FLiveLogIndex, full);
+  FLiveLogStamp := Now;
+  FLiveLogChars := 0;
+end;
+
+procedure TAgent.LiveLogEnd;
+var
+  answer, full: string;
+begin
+  if FLiveLogIndex < 0 then
+    Exit;
+  try
+    if (FMemo <> nil) and (FMemo.Root = FLiveLogMemoRoot) then
+    begin
+      answer := LastAnswerLocked;
+      if answer = '' then
+        answer := FLiveAnswer;
+      full := '问：' + FLiveLogQuestion + ' ｜ 答：' + MemoClip(answer, 200);
+      FMemo.UpdateLogEntry(FLiveLogIndex, full);
+    end;
+  finally
+    FLiveLogIndex := -1;
+    FLiveLogQuestion := '';
+    FLiveAnswer := '';
+    FLiveLogMemoRoot := '';
+  end;
+end;
+
+procedure TAgent.PersistStepLocked(soloOn: Boolean);
+begin
+  if (not Assigned(FPersist)) or soloOn then
+    Exit;
+  try
+    FPersist(FID, SnapshotLocked);
+  except
+    // 中途写盘失败不打断这一轮，finally 里还会再写一次
+  end;
+end;
+
+function TAgent.Interject(const text: string): Boolean;
+var
+  t: string;
+begin
+  Result := False;
+  t := TrimU(text);
+  if t = '' then
+    Exit;
+  FRunMu.Enter;
+  try
+    if not FRunning then
+      Exit;
+  finally
+    FRunMu.Leave;
+  end;
+  FInterjectMu.Enter;
+  try
+    FInterjects.Add(t);
+    Result := True;
+  finally
+    FInterjectMu.Leave;
+  end;
+end;
+
+function TAgent.TakeInterjects(out texts: TStrArr): Boolean;
+var
+  i: Integer;
+begin
+  texts := nil;
+  FInterjectMu.Enter;
+  try
+    Result := FInterjects.Count > 0;
+    if not Result then
+      Exit;
+    SetLength(texts, FInterjects.Count);
+    for i := 0 to FInterjects.Count - 1 do
+      texts[i] := FInterjects[i];
+    FInterjects.Clear;
+  finally
+    FInterjectMu.Leave;
+  end;
+end;
+
+procedure TAgent.ConsumeInterjectsLocked(soloOn: Boolean);
+var
+  texts: TStrArr;
+  i: Integer;
+  ev: TWxEvent;
+begin
+  if not TakeInterjects(texts) then
+    Exit;
+  for i := 0 to High(texts) do
+  begin
+    AddMessage(FMsgs, NewMessage(RoleUser, texts[i]));
+    ev := EmptyEvent(evInterject);
+    ev.Text := texts[i];
+    SendEvent(ev);
+  end;
+  PersistStepLocked(soloOn);
+end;
+
+function TAgent.Snapshot: TMessageArr;
+begin
+  FMu.Enter;
+  try
+    Result := SnapshotLocked;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.RefreshSystemLocked;
+var
+  full: string;
+  tmp: TMessageArr;
+  i: Integer;
+begin
+  full := FSystem;
+  if Assigned(FCtxFn) then
+    full := full + FCtxFn();
+  { 按需模式下不注入会话摘要 / 流水：它们每轮都在变，放在 messages[0]
+    会把后面所有历史消息挤出可缓存前缀。模型需要时用 memo_list 查。 }
+  if FMemoPromptInject and (FMemo <> nil) then
+    full := full + FMemo.Prompt;
+  if (Length(FMsgs) > 0) and (FMsgs[0].Role = RoleSystem) then
+    FMsgs[0].Content := full
+  else
+  begin
+    SetLength(tmp, Length(FMsgs) + 1);
+    tmp[0] := NewMessage(RoleSystem, full);
+    for i := 0 to High(FMsgs) do
+      tmp[i + 1] := FMsgs[i];
+    FMsgs := tmp;
+  end;
+end;
+
+procedure TAgent.SetSystem(const s: string);
+begin
+  if TrimU(s) = '' then
+    Exit;
+  if not FMu.TryEnter then
+  begin
+    FPendMu.Enter;
+    try
+      FPendSys := s;
+      FPendSysSet := True;
+    finally
+      FPendMu.Leave;
+    end;
+    Exit;
+  end;
+  try
+    SetSystemLocked(s);
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SetSystemLocked(const s: string);
+var
+  tmp: TMessageArr;
+  i: Integer;
+begin
+  FSystem := s;
+  if (Length(FMsgs) > 0) and (FMsgs[0].Role = RoleSystem) then
+    FMsgs[0].Content := s
+  else
+  begin
+    SetLength(tmp, Length(FMsgs) + 1);
+    tmp[0] := NewMessage(RoleSystem, s);
+    for i := 0 to High(FMsgs) do
+      tmp[i + 1] := FMsgs[i];
+    FMsgs := tmp;
+  end;
+end;
+
+procedure TAgent.SetGuardConfig(const cfg: TGuardConfig);
+begin
+  if not FMu.TryEnter then
+  begin
+    FPendMu.Enter;
+    try
+      FPendGuard := cfg;
+      FPendGuardSet := True;
+    finally
+      FPendMu.Leave;
+    end;
+    Exit;
+  end;
+  try
+    FGuardCfg := SanitizeGuard(cfg);
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.GuardConfig: TGuardConfig;
+begin
+  FMu.Enter;
+  try
+    Result := FGuardCfg;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SetContextWindow(n: Integer);
+begin
+  if not FMu.TryEnter then
+  begin
+    FPendMu.Enter;
+    try
+      FPendWin := n;
+      FPendWinSet := True;
+    finally
+      FPendMu.Leave;
+    end;
+    Exit;
+  end;
+  try
+    FContextWindow := n;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SetFoldPolicy(const modeKey: string; pct: Integer);
+begin
+  { 跟 SetContextWindow 同一个套路：拿不到锁（agent 正在跑）就记进待应用槽，
+    下一轮 / 下一步开头由 ConsumePending 合并。同步改会跟整轮任务互等。 }
+  if not FMu.TryEnter then
+  begin
+    FPendMu.Enter;
+    try
+      FPendFoldMode := FoldModeOf(modeKey);
+      FPendFoldPct := SanitizeFoldPct(pct);
+      FPendFoldSet := True;
+    finally
+      FPendMu.Leave;
+    end;
+    Exit;
+  end;
+  try
+    FFoldMode := FoldModeOf(modeKey);
+    FFoldPct := SanitizeFoldPct(pct);
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.FoldModeNow: TFoldMode;
+begin
+  if FMu.TryEnter then
+    try
+      Result := FFoldMode;
+    finally
+      FMu.Leave;
+    end
+  else
+    Result := FFoldMode;
+end;
+
+function TAgent.FoldPctNow: Integer;
+begin
+  if FMu.TryEnter then
+    try
+      Result := SanitizeFoldPct(FFoldPct);
+    finally
+      FMu.Leave;
+    end
+  else
+    Result := SanitizeFoldPct(FFoldPct);
+end;
+
+{ 把待应用槽里的东西合并进正在跑的这轮。调用方必须已经持着 FMu。 }
+procedure TAgent.ConsumePending;
+var
+  hasGuard, hasWin, hasSys, hasMemo, hasFold: Boolean;
+  g: TGuardConfig;
+  w, foldPct: Integer;
+  foldMode: TFoldMode;
+  sysText: string;
+  mNew, mOld: TMemoStore;
+begin
+  hasGuard := False;
+  hasWin := False;
+  hasSys := False;
+  hasMemo := False;
+  hasFold := False;
+  w := 0;
+  foldPct := 0;
+  foldMode := fmLocal;
+  sysText := '';
+  mNew := nil;
+
+  FPendMu.Enter;
+  try
+    if FPendGuardSet then
+    begin
+      g := FPendGuard;
+      hasGuard := True;
+      FPendGuardSet := False;
+    end;
+    if FPendWinSet then
+    begin
+      w := FPendWin;
+      hasWin := True;
+      FPendWinSet := False;
+    end;
+    if FPendSysSet then
+    begin
+      sysText := FPendSys;
+      hasSys := True;
+      FPendSysSet := False;
+    end;
+    if FPendMemoSet then
+    begin
+      mNew := FPendMemoNew;
+      FPendMemoNew := nil;
+      hasMemo := True;
+      FPendMemoSet := False;
+    end;
+    if FPendFoldSet then
+    begin
+      foldMode := FPendFoldMode;
+      foldPct := FPendFoldPct;
+      hasFold := True;
+      FPendFoldSet := False;
+    end;
+  finally
+    FPendMu.Leave;
+  end;
+
+  if hasGuard then
+    FGuardCfg := SanitizeGuard(g);
+  if hasWin and (w > 0) then
+    FContextWindow := w;
+  if hasFold then
+  begin
+    FFoldMode := foldMode;
+    FFoldPct := SanitizeFoldPct(foldPct);
+  end;
+  if hasSys then
+    SetSystemLocked(sysText);
+  if hasMemo and (mNew <> nil) then
+  begin
+    mOld := FMemo;
+    FMemo := mNew;
+    RefreshSystemLocked;
+    // 换目录时 Hub 没敢 Free 旧对象（agent 手里还指着它），归这儿收尾
+    if mOld <> nil then
+      mOld.Free;
+  end;
+end;
+
+procedure TAgent.Clear;
+var
+  kept: TMessageArr;
+  i: Integer;
+begin
+  FMu.Enter;
+  try
+    SetLength(kept, 0);
+    for i := 0 to High(FMsgs) do
+      if FMsgs[i].Role = RoleSystem then
+      begin
+        SetLength(kept, Length(kept) + 1);
+        kept[High(kept)] := FMsgs[i];
+      end;
+    FMsgs := kept;
+    FUsage := EmptyUsage;
+    // 清空后上下文只剩 system：占用得跟着回落，否则侧栏还挂着清空前的百分比
+    FUsedTokens := EstimateAllLocked(0);
+    FLastEst := FUsedTokens;
+    FTitle := '';
+    FUpdated := Now;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.History: TChatItemArr;
+var
+  i, n: Integer;
+begin
+  { 定时任务在后台跑这一轮时会一直握着 FMu（整轮都可能几分钟）。界面这时
+    若刚好切到那个会话、要重画历史，Enter 会把主线程钉在这儿 —— 看起来就是
+    「程序卡死」。所以这里和 Meta / MessageCount 一样用 TryEnter：拿不到锁就
+    给上一次的快照，等这一轮结束后的刷新再补上。History 只供显示，不参与落盘。 }
+  if not FMu.TryEnter then
+  begin
+    Result := FSnapChat;
+    Exit;
+  end;
+  try
+    SetLength(Result, 0);
+    n := 0;
+    for i := 0 to High(FMsgs) do
+    begin
+      if FMsgs[i].Role = RoleUser then
+      begin
+        SetLength(Result, n + 1);
+        Result[n].Role := RoleUser;
+        Result[n].Content := FMsgs[i].Content;
+        Result[n].Fold := IsFoldSummary(FMsgs[i].Content);
+        Inc(n);
+        Continue;
+      end;
+      if (FMsgs[i].Role = RoleAssistant) and (TrimU(FMsgs[i].Content) <> '') then
+      begin
+        SetLength(Result, n + 1);
+        Result[n].Role := RoleAssistant;
+        Result[n].Content := FMsgs[i].Content;
+        Result[n].Fold := False;
+        Inc(n);
+      end;
+    end;
+    FSnapChat := Result;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.Meta(out title: string; out turns: Integer; out usage: TUsage);
+begin
+  if FMu.TryEnter then
+  try
+    SnapLocked;
+    title := FTitle;
+    turns := FSnapTurns;
+    usage := FUsage;
+  finally
+    FMu.Leave;
+  end
+  else
+  begin
+    title := FSnapTitle;
+    turns := FSnapTurns;
+    usage := FSnapUsage;
+  end;
+end;
+
+function TAgent.UsageTotal: Integer;
+begin
+  if FMu.TryEnter then
+  try
+    Result := FUsage.TotalTokens;
+    FSnapUsage := FUsage;
+  finally
+    FMu.Leave;
+  end
+  else
+    Result := FSnapUsage.TotalTokens;
+end;
+
+procedure TAgent.SetUsageTotal(n: Integer);
+begin
+  if n <= 0 then
+    Exit;
+  if not FMu.TryEnter then
+    Exit;
+  try
+    // 只恢复总量：prompt / completion 的拆分对界面没用，别造两个假数
+    FUsage.TotalTokens := n;
+    FSnapUsage := FUsage;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.UsageSnapshot: TUsage;
+begin
+  if FMu.TryEnter then
+  try
+    Result := FUsage;
+    FSnapUsage := FUsage;
+  finally
+    FMu.Leave;
+  end
+  else
+    Result := FSnapUsage;
+end;
+
+procedure TAgent.SetUsage(const u: TUsage);
+begin
+  if not FMu.TryEnter then
+    Exit;
+  try
+    { 老版本 session.json 没有 tokens 键：别把 Restore 估算出来的上下文规模抹成 0 }
+    if u.TotalTokens > 0 then
+      FUsage.TotalTokens := u.TotalTokens;
+    { 入 / 出拆分也一并恢复：老 session.json 没这两个键，读到 0 就别覆盖 }
+    if u.PromptTokens > 0 then
+      FUsage.PromptTokens := u.PromptTokens;
+    if u.CompletionTokens > 0 then
+      FUsage.CompletionTokens := u.CompletionTokens;
+    { 命中率只有新算法这一条路径。老 session.json 没存 cache_prompt，
+      逐轮分母已经丢了，拿累计命中硬凑分母只会又显示成误导性的 100%：
+      这段历史按「接口未提供」处理，之后的新轮次从 0 开始逐轮重新累计。 }
+    if u.CachePromptTokens > 0 then
+    begin
+      FUsage.CacheHitTokens := u.CacheHitTokens;
+      FUsage.CacheMissTokens := u.CacheMissTokens;
+      FUsage.CachedTokens := u.CachedTokens;
+      FUsage.CachePromptTokens := u.CachePromptTokens;
+    end
+    else
+    begin
+      FUsage.CacheHitTokens := UsageUnknown;
+      FUsage.CacheMissTokens := UsageUnknown;
+      FUsage.CachedTokens := UsageUnknown;
+      FUsage.CachePromptTokens := 0;
+    end;
+    FSnapUsage := FUsage;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function TAgent.UpdatedAt: TDateTime;
+begin
+  if FMu.TryEnter then
+  try
+    Result := FUpdated;
+    FSnapUpdated := FUpdated;
+  finally
+    FMu.Leave;
+  end
+  else
+    Result := FSnapUpdated;
+end;
+
+function TAgent.MessageCount: Integer;
+begin
+  if FMu.TryEnter then
+  try
+    Result := Length(FMsgs);
+    FSnapMsgs := Result;
+  finally
+    FMu.Leave;
+  end
+  else
+    Result := FSnapMsgs;
+end;
+
+{ =========================================================
+   停止
+  ========================================================= }
+
+function TAgent.Stop: Boolean;
+begin
+  FRunMu.Enter;
+  try
+    Result := FRunning;
+    if FRunning then
+      FCancelling := True;
+  finally
+    FRunMu.Leave;
+  end;
+end;
+
+function TAgent.Running: Boolean;
+begin
+  FRunMu.Enter;
+  try
+    Result := FRunning;
+  finally
+    FRunMu.Leave;
+  end;
+end;
+
+function TAgent.Stopped: Boolean;
+begin
+  FRunMu.Enter;
+  try
+    Result := FCancelling;
+  finally
+    FRunMu.Leave;
+  end;
+end;
+
+function TAgent.ShouldCancel: Boolean;
+begin
+  Result := Stopped;
+end;
+
+{ =========================================================
+   上下文窗口
+  ========================================================= }
+
+function TAgent.ContextStatsLocked: TContextStats;
+var
+  usable, reserve: Integer;
+  q: Int64;
+begin
+  UsableWindowFor(FContextWindow, usable, reserve);
+  Result.Window := FContextWindow;
+  Result.Usable := usable;
+  Result.Reserve := reserve;
+  Result.Used := FUsedTokens;
+  Result.Messages := Length(FMsgs);
+  Result.Folded := FFoldedCount;
+  Result.Folds := FFoldTimes;
+  Result.Trimmed := FTrimmedCount;
+  Result.Percent := 0;
+  if usable > 0 then
+  begin
+    { FUsedTokens 是服务端实测 prompt_tokens，可达千万级；
+      *100 会溢出 32 位 Integer（如 21852155*100），先转 Int64。
+      按实际比例显示，不再夹到 100%；只在极端值上夹到 Integer 上限。 }
+    q := Int64(FUsedTokens) * 100 div usable;
+    if q < 0 then q := 0;
+    if q > High(Integer) then q := High(Integer);
+    Result.Percent := Integer(q);
+  end;
+end;
+
+function TAgent.ContextStats: TContextStats;
+begin
+  if FMu.TryEnter then
+  try
+    Result := ContextStatsLocked;
+    FSnapCtx := Result;
+  finally
+    FMu.Leave;
+  end
+  else
+    Result := FSnapCtx;
+end;
+
+function TAgent.PTok(n: Integer): Integer;
+begin
+  if n <= 0 then
+    Exit(0);
+  Result := Round(n * FCalib);
+  if Result < 1 then
+    Result := 1;
+end;
+
+function TAgent.EstimateAllLocked(toolTokens: Integer): Integer;
+var
+  i: Integer;
+begin
+  Result := PTok(toolTokens + 8);
+  for i := 0 to High(FMsgs) do
+    Inc(Result, PTok(MsgTokens(FMsgs[i])));
+end;
+
+function TAgent.PreflightLocked(toolTokens: Integer): TStrArr;
+var
+  win, total, usable, reserve, n, before, after: Integer;
+  notes: TStrArr;
+  dropped: Integer;
+  ok: Boolean;
+  foldErr: string;
+begin
+  win := FContextWindow;
+  total := EstimateAllLocked(toolTokens);
+  { 上一轮服务端报的实际 prompt 拿它当下限：本地估算偏低时（分词器差异），
+    折叠阈值不能跟着偏低，否则会一直停在「八成多」把折叠按钮永远按住不响。 }
+  if FUsedTokens > total then
+    total := FUsedTokens;
+  FUsedTokens := total;
+  SetLength(notes, 0);
+  dropped := 0;
+  foldErr := '';
+  if win <= 0 then
+  begin
+    FLastEst := FUsedTokens;      // 未配置窗口：只统计，不动手
+    Exit(nil);
+  end;
+  UsableWindowFor(win, usable, reserve);
+
+  { total 可达千万级，total*100 会溢出 32 位 Integer，先转 Int64 再比 }
+  if Int64(total) * 100 > Int64(usable) * ctxFoldAt then
+  begin
+    ok := False;
+    if FFoldMode = fmModel then
+    begin
+      { 新的折叠方式：不立刻折，先让模型把早期对话压成摘要，拿到之后再一次性
+        折掉 FFoldPct。摘要失败就回落到本地摘要 —— 窗口该保还是要保。 }
+      ok := CompactByModelLocked(toolTokens, total, dropped, before, after, foldErr);
+      if ok and (dropped > 0) then
+      begin
+        SetLength(notes, Length(notes) + 1);
+        notes[High(notes)] := Format(
+          Tr('上下文接近上限，已请模型把最早的 %d 条消息压缩成摘要（约 %d → %d tokens），摘要已拼在本轮上下文开头；原文仍保存在本机 archive.jsonl 中。',
+            'Context was near the limit: asked the model to compress the earliest %d messages into a summary (~%d -> %d tokens). The summary leads the context from this turn on; originals stay in archive.jsonl.'),
+          [dropped, before, after]);
+        total := after;
+      end;
+    end;
+    if (not ok) or (dropped = 0) then
+    begin
+      ok := CompactLocked(toolTokens, total, dropped, before, after) and (dropped > 0);
+      if ok then
+      begin
+        SetLength(notes, Length(notes) + 1);
+        if foldErr <> '' then
+          notes[High(notes)] := Format(
+            Tr('模型压缩没成功（%s），已改用本地摘要：把最早的 %d 条消息折叠为摘要（约 %d → %d tokens），原文仍保存在本机 archive.jsonl 中。',
+              'Model compression failed (%s); fell back to a local summary of the earliest %d messages (~%d -> %d tokens). Originals are kept locally in archive.jsonl.'),
+            [foldErr, dropped, before, after])
+        else
+          notes[High(notes)] := Format(
+            Tr('上下文接近上限，已把最早的 %d 条消息折叠为摘要（约 %d → %d tokens），原文仍保存在本机 archive.jsonl 中。', 'Context is near the limit: folded the earliest %d messages into a summary (~%d -> %d tokens). The originals are kept locally in archive.jsonl.'),
+            [dropped, before, after]);
+        total := after;
+      end;
+    end;
+  end;
+
+  if total > usable then
+  begin
+    if HardTrimLocked(toolTokens, usable, dropped, before, after) and (dropped > 0) then
+    begin
+      Inc(FTrimmedCount, dropped);
+      case FTrimNotices of
+        0:
+          begin
+            SetLength(notes, Length(notes) + 1);
+            notes[High(notes)] := Format(
+              Tr('折叠后仍超出窗口，为避免请求被服务端拒绝，已丢弃最早的 %d 条消息（约 %d → %d tokens），原文已存入 archive.jsonl。', 'Still over the window after folding: dropped the earliest %d messages (~%d -> %d tokens) to avoid a server rejection. Originals are in archive.jsonl.'),
+              [dropped, before, after]);
+          end;
+        1:
+          begin
+            SetLength(notes, Length(notes) + 1);
+            notes[High(notes)] := Format(
+              Tr('为维持窗口仍在丢弃更早的历史（本会话累计 %d 条）。窗口 %d 对当前配置偏小：', 'Still dropping older history to stay within the window (%d messages in this conversation). The window %d is too small for this setup: ') +
+              Tr('system 提示加最近一轮对话已占满预算，建议在「设置 → 上下文窗口」调大，或开新对话。', 'the system prompt plus the latest turn already fill the budget; increase Settings > Context window, or start a new chat.'),
+              [FTrimmedCount, win]);
+          end;
+      end;
+      Inc(FTrimNotices);
+      total := after;
+    end;
+  end;
+
+  if total > usable then
+  begin
+    SetLength(notes, Length(notes) + 1);
+    notes[High(notes)] := Format(
+      Tr('当前上下文约 %d tokens，已超出可用预算 %d（窗口 %d − 预留输出 %d），本次请求仍可能被服务端拒绝：', 'Current context is about %d tokens, over the usable budget %d (window %d - reserved output %d). The server may still reject this request: ') +
+      Tr('请在「设置 → 上下文窗口」核对模型真实窗口，或开新对话、调小单条工具输出。', 'check the real window under Settings > Context window, start a new chat, or shrink individual tool output.'),
+      [total, usable, win, reserve]);
+  end;
+  FLastEst := FUsedTokens;
+  Result := notes;
+end;
+
+function TAgent.HardTrimLocked(toolTokens, limit: Integer;
+  out dropped, before, after: Integer): Boolean;
+var
+  i, cut, base, n: Integer;
+  suffix: array of Integer;
+  trimmed, newMsgs: TMessageArr;
+begin
+  Result := False;
+  dropped := 0;
+  before := 0;
+  after := 0;
+  n := Length(FMsgs);
+  if (limit <= 0) or (n <= 2) then
+    Exit;
+
+  base := PTok(toolTokens + 8) + PTok(MsgTokens(FMsgs[0]));
+  SetLength(suffix, n + 1);
+  for i := n - 1 downto 1 do
+    suffix[i] := suffix[i + 1] + PTok(MsgTokens(FMsgs[i]));
+  before := base + suffix[1];
+  if before <= limit then
+  begin
+    after := before;
+    Exit;
+  end;
+
+  cut := 0;
+  for i := 1 to n - 1 do
+  begin
+    if FMsgs[i].Role <> RoleUser then
+      Continue;
+    if n - i < 2 then
+      Break;                       // 至少留一条 user 与一条 assistant
+    cut := i;
+    if base + suffix[i] <= limit then
+      Break;
+  end;
+  if cut <= 1 then
+  begin
+    after := before;
+    Exit;
+  end;
+
+  trimmed := SliceMsgs(FMsgs, 1, cut);
+  if Length(trimmed) = 0 then
+  begin
+    after := before;
+    Exit;
+  end;
+  if Assigned(FArchive) and (FID <> '') then
+    FArchive(FID, trimmed);
+
+  SetLength(newMsgs, 1 + (n - cut));
+  newMsgs[0] := FMsgs[0];
+  for i := cut to n - 1 do
+    newMsgs[1 + i - cut] := FMsgs[i];
+  FMsgs := newMsgs;
+  after := base + suffix[cut];
+  FUsedTokens := after;
+  dropped := Length(trimmed);
+  Result := True;
+end;
+
+function TAgent.CompactLocked(toolTokens, floorTok: Integer;
+  out dropped, before, after: Integer): Boolean;
+var
+  usable, reserve, base, total, target, cut, keep, sum, i, n: Integer;
+  foldedMsgs, kept, newMsgs: TMessageArr;
+  summary: string;
+  foldMsg: TMessage;
+begin
+  Result := False;
+  dropped := 0;
+  UsableWindowFor(FContextWindow, usable, reserve);
+  n := Length(FMsgs);
+  base := PTok(toolTokens + 8);
+  if n > 0 then
+    Inc(base, PTok(MsgTokens(FMsgs[0])));
+  total := base;
+  for i := 1 to n - 1 do
+    Inc(total, PTok(MsgTokens(FMsgs[i])));
+  if floorTok > total then
+    total := floorTok;            // 本地估算偏低：按服务端实测值判阈值
+  before := total;
+  FUsedTokens := total;
+  if (usable <= 0) or (n <= 2) then
+  begin
+    after := total;
+    Exit;
+  end;
+  if Int64(total) * 100 <= Int64(usable) * ctxFoldAt then
+  begin
+    after := total;
+    Exit;
+  end;
+
+  target := usable * ctxFoldTarget div 100;
+  cut := 0;
+  keep := 0;
+  sum := base;
+  for i := n - 1 downto 1 do
+  begin
+    if (sum + PTok(MsgTokens(FMsgs[i])) > target) and (keep >= ctxMinKeep) then
+      Break;
+    Inc(sum, PTok(MsgTokens(FMsgs[i])));
+    Inc(keep);
+    cut := i;
+  end;
+  if (cut <= 1) and (n > ctxMinKeep + 1) then
+    cut := n - ctxMinKeep;
+  while (cut > 1) and ((cut >= n) or (FMsgs[cut].Role <> RoleUser)) do
+    Dec(cut);
+  if (cut <= 1) or (cut >= n) then
+  begin
+    after := total;
+    Exit;
+  end;
+
+  foldedMsgs := SliceMsgs(FMsgs, 1, cut);
+  if Length(foldedMsgs) = 0 then
+  begin
+    after := total;
+    Exit;
+  end;
+  summary := FoldSummary(foldedMsgs);
+
+  kept := SliceMsgs(FMsgs, cut, n);
+  after := PTok(toolTokens + 8) + PTok(MsgTokens(FMsgs[0])) +
+    PTok(MsgTokens(NewMessage(RoleUser, summary)));
+  for i := 0 to High(kept) do
+    Inc(after, PTok(MsgTokens(kept[i])));
+  if after >= before - Int64(before) * ctxFoldMinGain div 100 then
+  begin
+    after := total;
+    Exit;
+  end;
+
+  if Assigned(FArchive) and (FID <> '') then
+    FArchive(FID, foldedMsgs);
+
+  SetLength(newMsgs, Length(kept) + 2);
+  newMsgs[0] := FMsgs[0];
+  foldMsg := NewMessage(RoleUser, summary);
+  newMsgs[1] := foldMsg;
+  for i := 0 to High(kept) do
+    newMsgs[2 + i] := kept[i];
+  FMsgs := newMsgs;
+  FFoldedCount := FoldedCountOf(summary);
+  Inc(FFoldTimes);
+  FUsedTokens := after;
+  dropped := Length(foldedMsgs);
+  Result := True;
+end;
+
+procedure TAgent.SilentEmit(const kind, text: string);
+begin
+  { 摘要请求也是一次 Chat 调用，流式开关一开就会一路回调。
+    这边只放行 notice（TLS 桥 / 证书之类的提示），正文和思维链一律丢掉。 }
+  if kind = 'notice' then
+    ProvEmit(kind, text);
+end;
+
+{ 先让模型压缩、再一次性折叠。
+  跟 CompactLocked 的区别只在摘要从哪来：切点（折掉哪几条）、保底条数、
+  归档、拼回消息数组全都一样 —— 两种方式折掉的段落必须一致，否则用户换
+  一种方式会发现「怎么折得更多/更少」。 }
+function TAgent.CompactByModelLocked(toolTokens, floorTok: Integer;
+  out dropped, before, after: Integer; out err: string): Boolean;
+var
+  usable, reserve, base, total, target, cut, keep, sum, i, n, totalMsg: Integer;
+  foldedMsgs, kept, newMsgs, req: TMessageArr;
+  summary, body, transcript, sysPrompt, ask: string;
+  res: TProviderResult;
+  foldMsg: TMessage;
+  ev: TWxEvent;
+  retryableIgnore: Boolean;
+begin
+  Result := False;
+  err := '';
+  dropped := 0;
+  before := 0;
+  after := 0;
+  if FProv = nil then
+  begin
+    err := Tr('没有可用的模型连接', 'No model connection');
+    Exit;
+  end;
+
+  UsableWindowFor(FContextWindow, usable, reserve);
+  n := Length(FMsgs);
+  base := PTok(toolTokens + 8);
+  if n > 0 then
+    Inc(base, PTok(MsgTokens(FMsgs[0])));
+  total := base;
+  for i := 1 to n - 1 do
+    Inc(total, PTok(MsgTokens(FMsgs[i])));
+  if floorTok > total then
+    total := floorTok;
+  before := total;
+  FUsedTokens := total;
+  if (usable <= 0) or (n <= 2) then
+  begin
+    after := total;
+    Exit;
+  end;
+  if Int64(total) * 100 <= Int64(usable) * ctxFoldAt then
+  begin
+    after := total;
+    Exit;
+  end;
+
+  { 折掉哪一段：从尾巴往前攒够 FFoldPct，至少留 ctxMinKeep 条 }
+  target := usable * SanitizeFoldPct(FFoldPct) div 100;
+  cut := 0;
+  keep := 0;
+  sum := base;
+  for i := n - 1 downto 1 do
+  begin
+    if (sum + PTok(MsgTokens(FMsgs[i])) > target) and (keep >= ctxMinKeep) then
+      Break;
+    Inc(sum, PTok(MsgTokens(FMsgs[i])));
+    Inc(keep);
+    cut := i;
+  end;
+  if (cut <= 1) and (n > ctxMinKeep + 1) then
+    cut := n - ctxMinKeep;
+  while (cut > 1) and ((cut >= n) or (FMsgs[cut].Role <> RoleUser)) do
+    Dec(cut);
+  if (cut <= 1) or (cut >= n) then
+  begin
+    after := total;
+    Exit;
+  end;
+
+  foldedMsgs := SliceMsgs(FMsgs, 1, cut);
+  if Length(foldedMsgs) = 0 then
+  begin
+    after := total;
+    Exit;
+  end;
+  transcript := FoldTranscript(foldedMsgs, foldMsgClip);
+  if transcript = '' then
+  begin
+    after := total;
+    Exit;
+  end;
+  dropped := Length(foldedMsgs);
+
+  SendEvent(EventNotice(Format(
+    Tr('上下文已用到 %d%%，先请模型把最早的 %d 条消息压缩成摘要（会多花一次请求，跑完再一次性折叠 %d%%）…',
+      'Context is at %d%%. Asking the model to compress the earliest %d messages first ' +
+      '(one extra request); the %d%% fold happens right after…'),
+    [Int64(total) * 100 div usable, dropped, SanitizeFoldPct(FFoldPct)])));
+
+  sysPrompt := Tr(
+    '你是对话压缩助手。用户正在一段长对话里，为了腾出上下文窗口，需要把较早的一批消息折叠掉。' +
+    '请把给你的记录压缩成一份能让人接着干活的摘要。要求：'#10 +
+    '1) 必须保留：任务目标、已确认的事实与数据、做出的决定及理由、用户的偏好与约束、' +
+    '涉及的文件/目录/命令/函数名、尚未完成的事项与下一步；'#10 +
+    '2) 可以丢弃：寒暄、重复、试错过程、与结论无关的长篇工具输出（只留关键结果）；'#10 +
+    '3) 用简体中文，Markdown 列表，按「目标 / 已完成 / 关键事实 / 待办」四块组织；'#10 +
+    '4) 只写记录里确实有的内容，拿不准的标「未确认」，不许编造；'#10 +
+    '5) 不要写「以上是摘要」「已压缩」这类话，直接给内容。',
+    'You compress conversations. The user is in a long chat and the earliest messages must be ' +
+    'folded away to free context. Compress the transcript below into a summary someone can keep ' +
+    'working from. Requirements:'#10 +
+    '1) Keep: the goal, confirmed facts and numbers, decisions and why, user preferences and ' +
+    'constraints, file/folder/command/function names involved, unfinished work and next steps;'#10 +
+    '2) Drop: pleasantries, repetition, dead ends, long tool output unrelated to the conclusions ' +
+    '(keep only the key results);'#10 +
+    '3) Use Markdown lists under four headings: Goal / Done / Key facts / TODO;'#10 +
+    '4) Only state what the transcript actually contains; mark uncertain items as "unconfirmed"; ' +
+    'never invent;'#10 +
+    '5) Do not say "here is a summary" or mention compression — output the content directly.');
+
+  ask := Format(Tr('下面是本会话最早的 %d 条消息（按轮次编号）。请按要求压缩成一份摘要，不超过 %d 字。'#10#10,
+    'Below are the earliest %d messages of this conversation (numbered by round). ' +
+    'Compress them into a summary of at most %d characters.'#10#10),
+    [dropped, foldSummaryMax]) + transcript;
+
+  SetLength(req, 2);
+  req[0] := NewMessage(RoleSystem, sysPrompt);
+  req[1] := NewMessage(RoleUser, ask);
+  res := FProv.Chat(req, nil, @SilentEmit, @ShouldCancel, err, retryableIgnore);
+  if Stopped then
+  begin
+    err := Tr('已停止', 'Stopped');
+    Exit;
+  end;
+
+  { 这一次请求是真花了钱的，用量记到本会话账上 —— 侧栏数字与对话上限都按它算 }
+  if res.HasUsage then
+  begin
+    Inc(FUsage.PromptTokens, res.Usage.PromptTokens);
+    Inc(FUsage.CompletionTokens, res.Usage.CompletionTokens);
+    Inc(FUsage.TotalTokens, res.Usage.TotalTokens);
+    MergeUsageCache(FUsage, res.Usage);
+    ev := EmptyEvent(evUsage);
+    ev.HasUsage := True;
+    ev.Usage := FUsage;
+    SendEvent(ev);
+  end;
+
+  body := TrimU(res.Text);
+  if (err <> '') or (body = '') then
+  begin
+    if err = '' then
+      err := Tr('模型没有返回摘要内容', 'The model returned no summary');
+    Exit;                        // 调用方回落到本地摘要
+  end;
+  if UTF8Len(body) > foldSummaryMax then
+    body := ClipRunes(body, foldSummaryMax);
+
+  { 折叠条数要把「之前折过的那段」算进去，否则侧栏的累计数会往回缩 }
+  totalMsg := Length(foldedMsgs);
+  for i := 0 to High(foldedMsgs) do
+    if (foldedMsgs[i].Role = RoleUser) and IsFoldSummary(foldedMsgs[i].Content) then
+      totalMsg := totalMsg + FoldedCountOf(foldedMsgs[i].Content) - 1;
+  summary := FoldHeadFor(totalMsg, True) + body;
+
+  kept := SliceMsgs(FMsgs, cut, n);
+  after := PTok(toolTokens + 8) + PTok(MsgTokens(FMsgs[0])) +
+    PTok(MsgTokens(NewMessage(RoleUser, summary)));
+  for i := 0 to High(kept) do
+    Inc(after, PTok(MsgTokens(kept[i])));
+  if after >= before then
+  begin
+    { 摘要比原文还长（窗口极小或模型不听话）：这次折叠没有意义，交回本地摘要 }
+    err := Tr('模型摘要没有比原文更短', 'The model summary was not shorter than the original');
+    Exit;
+  end;
+
+  if Assigned(FArchive) and (FID <> '') then
+    FArchive(FID, foldedMsgs);
+
+  SetLength(newMsgs, Length(kept) + 2);
+  newMsgs[0] := FMsgs[0];
+  foldMsg := NewMessage(RoleUser, summary);
+  newMsgs[1] := foldMsg;
+  for i := 0 to High(kept) do
+    newMsgs[2 + i] := kept[i];
+  FMsgs := newMsgs;
+  FFoldedCount := FoldedCountOf(summary);
+  Inc(FFoldTimes);
+  FUsedTokens := after;
+  Result := True;
+
+  { 把摘要交给界面显示成一块可展开的折叠条：用户能看见模型到底记下了什么 }
+  ev := EmptyEvent(evFold);
+  ev.Text := summary;
+  SendEvent(ev);
+end;
+
+procedure TAgent.PersistNow;
+begin
+  FMu.Enter;
+  try
+    if Assigned(FPersist) then
+      FPersist(FID, SnapshotLocked);
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.RestoreFoldStatsLocked;
+var
+  i: Integer;
+begin
+  FFoldedCount := 0;
+  FFoldTimes := 0;
+  for i := 0 to High(FMsgs) do
+  begin
+    if FMsgs[i].Role <> RoleUser then
+      Continue;
+    if not IsFoldSummary(FMsgs[i].Content) then
+      Continue;
+    Inc(FFoldTimes);
+    Inc(FFoldedCount, FoldedCountOf(FMsgs[i].Content));
+  end;
+end;
+
+{ =========================================================
+   事件
+  ========================================================= }
+
+procedure TAgent.SendEvent(const Ev: TWxEvent);
+begin
+  { Run 里每次抛事件都顺手刷一遍读侧快照：界面线程 TryEnter 失败时至少能看到
+    到这一步为止的进度（轮数 / token / 上下文百分比），而不是一直显示 0。
+    只有 Run 期间（FRunning，且一定持着 FMu）才刷，其它路径不碰 FMsgs。 }
+  if FRunning then
+    SnapLocked;
+  if Assigned(FEmit) then
+    FEmit(Ev);
+end;
+
+procedure TAgent.SendTurnDone;
+begin
+  if FTurnDone then
+    Exit;
+  FTurnDone := True;
+  SendEvent(EmptyEvent(evTurnDone));
+end;
+
+{ 以下都在持锁状态下调用 }
+procedure TAgent.SnapLocked;
+var
+  i: Integer;
+begin
+  FSnapTitle := FTitle;
+  FSnapUsage := FUsage;
+  FSnapUpdated := FUpdated;
+  FSnapMsgs := Length(FMsgs);
+  FSnapCtx := ContextStatsLocked;
+  FSnapTurns := 0;
+  for i := 0 to High(FMsgs) do
+    if FMsgs[i].Role = RoleUser then
+      Inc(FSnapTurns);
+end;
+
+procedure TAgent.EmitCtxOf(const st: TContextStats);
+var
+  ev: TWxEvent;
+begin
+  ev := EmptyEvent(evContext);
+  ev.HasCtx := True;
+  ev.Ctx := st;
+  SendEvent(ev);
+end;
+
+procedure TAgent.ProvEmit(const kind, text: string);
+var
+  ev: TWxEvent;
+begin
+  { 正文片段顺手喂给本轮流水：回答还在流式吐字时就已经在盘上了 }
+  if kind = 'text' then
+    LiveLogFeed(text);
+  ev := EmptyEvent(kind);
+  { Provider 把思考片段作为 'reasoning' 事件的 text 参数传过来；界面读的是
+    Ev.Reasoning。以前只填 Ev.Text，字段对不上，展开后台操作也看不到思考。 }
+  if kind = 'reasoning' then
+    ev.Reasoning := text
+  else
+    ev.Text := text;
+  SendEvent(ev);
+end;
+
+function TAgent.ChatWithNetRetry(defs: TJSONArray; out res: TProviderResult;
+  out errText: string): Boolean;
+var
+  retryable: Boolean;
+  tries, waitTick: Integer;
+begin
+  Result := False;
+  errText := '';
+  tries := 0;
+  while True do
+  begin
+    res := FProv.Chat(FMsgs, defs, @ProvEmit, @ShouldCancel, errText, retryable);
+    if errText = '' then
+      Exit(True);                     { 拿到结果（含 Chat 内部识别到「已停止」的情况） }
+    if Stopped then
+      Exit(False);                    { 用户点停止：交给调用方 EmitStop，不报成网络错误 }
+    if (not retryable) or (NetRetryTimes < 0) then
+      Exit(False);                    { 4xx / 500 / 解析失败，或用户关掉了重试 }
+    if tries >= NetRetryTimes then
+    begin
+      { 次数用尽：这次才算失败，红色提示，并把重试次数告诉用户 }
+      errText := Format(
+        Tr('连续 %d 次网络错误：%s', 'Consecutive network errors (%d): %s'),
+        [NetRetryTimes, errText]);
+      Exit(False);
+    end;
+    Inc(tries);
+    { 黄色通知：本轮还没失败，只是在等一下继续 }
+    SendEvent(EventNotice(Format(
+      Tr('网络错误，%d 秒后自动重试（第 %d/%d 次）：%s',
+         'Network error, retrying in %d s (attempt %d/%d): %s'),
+      [NetRetryDelaySec, tries, NetRetryTimes, errText])));
+    { 可中断等待：每 100ms 看一次「停止」，用户不必干等满延时 }
+    waitTick := NetRetryDelaySec * 10;
+    while waitTick > 0 do
+    begin
+      if Stopped then
+        Exit(False);
+      Sleep(100);
+      Dec(waitTick);
+    end;
+  end;
+end;
+
+{ =========================================================
+   主循环
+  ========================================================= }
+
+procedure TAgent.Run(const userText: string; Emit: TWxEmit);
+var
+  cfg: TGuardConfig;
+  g: TTurnGuard;
+  maxSteps, step, blocked, i: Integer;
+  defs: TJSONArray;
+  res: TProviderResult;
+  notes: TStrArr;
+  tc: TToolCall;
+  fp, why, note, outText, content, toolErr, errText: string;
+  verdict: TGuardVerdict;
+  decision: TApproveDecision;
+  stale, n2: Boolean;
+  staleN: Integer;
+  elapsed: Integer;
+  toolTick: DWORD;
+  ratio: Double;
+  ev: TWxEvent;
+  assistantMsg: TMessage;
+  toolMsg: TMessage;
+  soloOld: TMessageArr;
+  soloOn: Boolean;
+begin
+  FMu.Enter;
+  try
+    FEmit := Emit;
+    FTurnDone := False;
+    // 上一轮还没跑起来的时候改的设置（见 FPend* 注释）在这一轮开头生效
+    ConsumePending;
+    FRunMu.Enter;
+    FCancelling := False;
+    FRunning := True;
+    FRunMu.Leave;
+    soloOld := nil;
+    soloOn := False;
+    try
+      if TrimU(userText) = '' then
+      begin
+        SendEvent(EventErr(Tr('消息为空', 'Empty message')));
+        Exit;
+      end;
+
+      if FTitle = '' then
+        FTitle := MakeTitle(userText);
+      FUpdated := Now;
+      RefreshSystemLocked;
+
+      { 「只带本轮」：把 [1..] 那段旧历史先摘下来，这一轮只发 system + 本条提问。
+        定时任务里同一个会话会反复跑，默认会把前几十轮的问答一起带上 —— 上下文
+        越滚越长、钱越来越贵，模型还容易顺着上文跑题。摘下来的历史在 finally 里
+        接回去，所以会话记录一字不少，只是模型这一轮看不到。 }
+      soloOld := nil;
+      soloOn := FSoloTurn;
+      if soloOn then
+      begin
+        if (Length(FMsgs) > 0) and (FMsgs[0].Role = RoleSystem) then
+        begin
+          soloOld := Copy(FMsgs, 1, Length(FMsgs) - 1);
+          SetLength(FMsgs, 1);
+        end
+        else
+        begin
+          soloOld := Copy(FMsgs, 0, Length(FMsgs));
+          SetLength(FMsgs, 0);
+        end;
+        RestoreFoldStatsLocked;
+        FUsedTokens := EstimateAllLocked(0);
+        FLastEst := FUsedTokens;
+      end;
+
+      SendEvent(EmptyEvent(evTurnStarted));
+      AddMessage(FMsgs, NewMessage(RoleUser, userText));
+      { 提问一进来就落盘：流水先建一条、消息先存一份，模型还没吐字也能看见 }
+      LiveLogBegin(MemoClip(userText, 100));
+      PersistStepLocked(soloOn);
+
+      cfg := FGuardCfg;
+      g := TTurnGuard.Create(cfg, FContextWindow);
+      try
+        g.BaseTokens := FUsage.TotalTokens;
+        if g.Off then
+          SendEvent(EventNotice(Tr('限制已关闭：不再限制步数 / 时长 / token，不拦重复调用，也不判停滞。需要中断请点停止。', 'Guards are off: no limits on steps / time / tokens, no repeat blocking, no stall detection. Use Stop to interrupt.')));
+
+        maxSteps := g.EffectiveSteps(cfg);
+        step := 0;
+        while step < maxSteps do
+        begin
+          // 任务进行中按了「保存并应用」：窗口 / 系统提示词从这一步起换新的。
+          // 步数、时长这些上限是这一轮开头定下的，本轮不重算（要等下一轮）。
+          ConsumePending;
+          { 用户在这期间插的话，下一步开始之前接进消息里 —— 模型这轮就能看到。
+            来不及消费的（比如最后一条回答已吐完）留给界面续成下一轮。 }
+          ConsumeInterjectsLocked(soloOn);
+          try
+            why := g.Budget(step, FUsage.TotalTokens);
+            if why <> '' then
+            begin
+              SoftLandLocked(why, why);
+              Exit;
+            end;
+
+            defs := FTools.Defs;
+            try
+              notes := PreflightLocked(ToolsTokens(defs));
+              if Length(notes) > 0 then
+              begin
+                for i := 0 to High(notes) do
+                  SendEvent(EventNotice(notes[i]));
+                EmitCtxOf(ContextStatsLocked);
+              end;
+              { 对话任务进行中的请求：网络错误按配置自动等待重发「继续」。
+                只有这一个调用点走重试；压缩折叠 / 软着陆 / 余额 / 模型列表都不走。
+                返回 False 时 errText 已设好：停止走下面的 EmitStop，最终失败走 EventErr。 }
+              ChatWithNetRetry(defs, res, errText);
+            finally
+              defs.Free;
+            end;
+
+            if errText <> '' then
+            begin
+              if Stopped then
+              begin
+                EmitStop;
+                Exit;
+              end;
+              SendEvent(EventErr(ContextHint(errText, FContextWindow)));
+              if (Length(FMsgs) > 0) and (FMsgs[High(FMsgs)].Role = RoleUser) then
+                SetLength(FMsgs, Length(FMsgs) - 1);
+              Exit;
+            end;
+
+            assistantMsg := NewMessage(RoleAssistant, res.Text);
+            assistantMsg.ToolCalls := res.ToolCalls;
+            AddMessage(FMsgs, assistantMsg);
+            PersistStepLocked(soloOn);
+
+            if res.HasUsage then
+            begin
+              Inc(FUsage.PromptTokens, res.Usage.PromptTokens);
+              Inc(FUsage.CompletionTokens, res.Usage.CompletionTokens);
+              Inc(FUsage.TotalTokens, res.Usage.TotalTokens);
+              MergeUsageCache(FUsage, res.Usage);
+              { 用服务端给的 prompt_tokens 校准本地估算：本地估算和服务端分词器
+                不在一把尺上，各算各的就会出现「折叠了但比例不掉」——折叠按估算
+                决定，进度条显示的却是服务端数字。校准后两边同尺，折叠多少掉多少。 }
+              if (res.Usage.PromptTokens > 0) and (FLastEst > 0) then
+              begin
+                ratio := res.Usage.PromptTokens / FLastEst;
+                if ratio < 0.5 then
+                  ratio := 0.5;
+                if ratio > 4 then
+                  ratio := 4;
+                if FCalib <= 0 then
+                  FCalib := ratio
+                else
+                  FCalib := FCalib * 0.5 + ratio * 0.5;
+                if FCalib < 0.5 then
+                  FCalib := 0.5;
+                if FCalib > 4 then
+                  FCalib := 4;
+                FUsedTokens := res.Usage.PromptTokens;
+              end;
+              ev := EmptyEvent(evUsage);
+              ev.HasUsage := True;
+              ev.Usage := FUsage;
+              SendEvent(ev);
+              EmitCtxOf(ContextStatsLocked);
+            end;
+
+            if Length(res.ToolCalls) = 0 then
+            begin
+              EmitCtxOf(ContextStatsLocked);
+              SendTurnDone;
+              FUpdated := Now;
+              Exit;
+            end;
+
+            blocked := 0;
+            for i := 0 to High(res.ToolCalls) do
+            begin
+              tc := res.ToolCalls[i];
+              ev := EmptyEvent(evToolDispatch);
+              ev.HasTool := True;
+              ev.Tool.ID := tc.ID;
+              ev.Tool.Name := tc.Name;
+              ev.Tool.Args := tc.Arguments;
+              ev.Tool.ReadOnly := FTools.IsReadOnlyTool(tc.Name);
+              SendEvent(ev);
+
+              // 重复闸
+              verdict := g.Before(tc.Name, tc.Arguments, fp, note);
+              if verdict = gvBlock then
+              begin
+                Inc(blocked);
+                ev := EmptyEvent(evToolResult);
+                ev.HasTool := True;
+                ev.Tool.ID := tc.ID;
+                ev.Tool.Name := tc.Name;
+                ev.Tool.Err := note;
+                ev.Tool.ElapsedMs := 0;
+                SendEvent(ev);
+                if g.MarkNotice('repeat-block') then
+                  SendEvent(EventNotice(note));
+                toolMsg := NewMessage(RoleTool, note);
+                toolMsg.ToolCallID := tc.ID;
+                toolMsg.Name := tc.Name;
+                AddMessage(FMsgs, toolMsg);
+                PersistStepLocked(soloOn);
+                Continue;
+              end;
+              if (verdict = gvWarn) and g.MarkNotice('repeat-warn') then
+                SendEvent(EventNotice(note));
+
+              { ---- 工具审批 ----
+                只读工具不问（读文件、列目录、查记忆本来就无害），
+                会动系统的（shell / write_file / MCP 写）在执行前过一道。
+                回调跑在工作线程里，实现方负责 Synchronize 到主线程弹框。 }
+              if FApprovalOn and (not ev.Tool.ReadOnly) and (not FApproveAll) then
+              begin
+                decision := adAllow;
+                if FSilent then
+                  decision := adAllow        // 定时任务后台跑：没人看着，别弹框
+                else if FAutoApprove then
+                  decision := adAllow
+                else if Assigned(FApproveFn) then
+                  decision := FApproveFn(tc.Name, tc.Arguments)
+                else
+                  decision := adAllow;      // 没人接管（比如无界面）就当放行
+
+                if decision = adAllowAll then
+                  FApproveAll := True;
+
+                if decision = adDeny then
+                begin
+                  note := '用户拒绝执行该工具调用（' + tc.Name + '）。' +
+                    '请不要重复尝试同一个调用，改用别的办法或直接说明情况。';
+                  ev := EmptyEvent(evToolResult);
+                  ev.HasTool := True;
+                  ev.Tool.ID := tc.ID;
+                  ev.Tool.Name := tc.Name;
+                  ev.Tool.Err := Tr('用户拒绝执行', 'User declined execution');
+                  ev.Tool.ElapsedMs := 0;
+                  SendEvent(ev);
+                  SendEvent(EventNotice(Tr('已拒绝执行 ', 'Declined ') + tc.Name));
+                  toolMsg := NewMessage(RoleTool, note);
+                  toolMsg.ToolCallID := tc.ID;
+                  toolMsg.Name := tc.Name;
+                  AddMessage(FMsgs, toolMsg);
+                  PersistStepLocked(soloOn);
+                  Continue;
+                end;
+              end;
+
+              toolTick := AgentTickCount;
+              outText := FTools.Execute(tc.Name, tc.Arguments, toolErr);
+              elapsed := Integer(AgentTickCount - toolTick);
+              content := outText;
+              if toolErr <> '' then
+              begin
+                if TrimU(content) = '' then
+                  content := 'ERROR: ' + toolErr
+                else
+                  content := content + #10 + 'ERROR: ' + toolErr;
+              end;
+
+              // 停滞闸
+              stale := g.After(fp, outText, staleN);
+              if stale then
+              begin
+                content := content + Format(#10#10 +
+                  '[系统] 该调用已经返回完全相同的内容 %d 次，继续调用不会得到新信息。' +
+                  '请改用其他工具或不同参数，或者直接基于已有信息作答。', [staleN]);
+                if g.MarkNotice('stale') then
+                  SendEvent(EventNotice(Tr('检测到同一调用反复返回相同结果，已提示模型换方法', 'The same call kept returning identical results; told the model to try another approach')));
+              end;
+
+              ev := EmptyEvent(evToolResult);
+              ev.HasTool := True;
+              ev.Tool.ID := tc.ID;
+              ev.Tool.Name := tc.Name;
+              ev.Tool.Output := outText;
+              ev.Tool.Err := toolErr;
+              ev.Tool.ElapsedMs := elapsed;
+              SendEvent(ev);
+
+              toolMsg := NewMessage(RoleTool, content);
+              toolMsg.ToolCallID := tc.ID;
+              toolMsg.Name := tc.Name;
+              AddMessage(FMsgs, toolMsg);
+              PersistStepLocked(soloOn);
+            end;
+
+            if (Length(res.ToolCalls) > 0) and (blocked = Length(res.ToolCalls)) then
+            begin
+              SoftLandLocked('检测到同一工具被反复调用', 'The same tool was called repeatedly');
+              Exit;
+            end;
+
+            if Stopped then
+            begin
+              EmitStop;
+              Exit;
+            end;
+            Inc(step);
+          except
+            on E: Exception do
+            begin
+              SendEvent(EventErr(Tr('本轮出错: ', 'Turn failed: ') + E.Message));
+              Exit;
+            end;
+          end;
+        end;
+
+        SoftLandLocked(Format('已达到最大步数 %d', [maxSteps]), Format('Reached the maximum of %d steps', [maxSteps]));
+      finally
+        g.Free;
+      end;
+    finally
+      { 「只带本轮」：先把摘下来的历史接回去，再做收尾和落盘 —— 顺序不能反，
+        否则 FPersist 写下去的就是「只剩本轮」的那一版，重启后记录真丢了。 }
+      if soloOn then
+        MergeSoloHistoryLocked(soloOld);
+      { 兜底收尾：出错、消息为空、异常这些中途退出的路径不会自己发 turn_done，
+        界面就永远停在「运行中」。这里补一次，且只会发一次。 }
+      SendTurnDone;
+      { 自动流水定稿：这一轮问了什么、答了什么。开头已经建好同一条，过程中
+        按流式正文更新过；这里只把最后那份答案写完整。正常结束 / 软着陆 /
+        中途出错都会走到，写失败不影响结果。问只留开头 100 字，答留 200 字
+        （结论通常在后半段，留太短就只剩「让我看看…」这种开场白）。
+        注入时 wxmemo.memoLogClip 还有一道上限，那边按「问 + 答 + 前缀」的
+        总长留了余量，不会把这里写下的答案再切一刀。 }
+      LiveLogEnd;
+      if Assigned(FPersist) then
+        FPersist(FID, SnapshotLocked);
+      FRunMu.Enter;
+      FRunning := False;
+      FCancelling := False;
+      FRunMu.Leave;
+      FEmit := nil;
+    end;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+procedure TAgent.SoftLandLocked(const reason, reasonEn: string);
+var
+  saved: string;
+  res: TProviderResult;
+  errText: string;
+  ev: TWxEvent;
+  retryableIgnore: Boolean;
+begin
+  SendEvent(EventNotice(Tr(reason, reasonEn) + #10 + Tr('已停止调用工具，正在用现有信息作答…', 'Stopped calling tools, answering with what we have…')));
+  if Stopped then
+  begin
+    EmitStop;
+    Exit;
+  end;
+
+  saved := '';
+  if (Length(FMsgs) > 0) and (FMsgs[0].Role = RoleSystem) then
+  begin
+    saved := FMsgs[0].Content;
+    FMsgs[0].Content := saved + #10#10 + '[本轮工具调用已终止]' + #10 + reason +
+      '。不要再请求任何工具，直接基于对话里已经拿到的信息给出最终答案；' +
+      '如果确实缺少关键信息，就说明缺什么，以及用户下一步可以怎么做。';
+  end;
+
+  res := FProv.Chat(FMsgs, nil, @ProvEmit, @ShouldCancel, errText, retryableIgnore);
+  if saved <> '' then
+    FMsgs[0].Content := saved;
+
+  if errText <> '' then
+  begin
+    if Stopped then
+    begin
+      EmitStop;
+      Exit;
+    end;
+    SendEvent(EventErr(ContextHint(errText, FContextWindow)));
+    SendTurnDone;
+    FUpdated := Now;
+    Exit;
+  end;
+
+  AddMessage(FMsgs, NewMessage(RoleAssistant, res.Text));
+  if res.HasUsage then
+  begin
+    Inc(FUsage.PromptTokens, res.Usage.PromptTokens);
+    Inc(FUsage.CompletionTokens, res.Usage.CompletionTokens);
+    Inc(FUsage.TotalTokens, res.Usage.TotalTokens);
+    MergeUsageCache(FUsage, res.Usage);
+    ev := EmptyEvent(evUsage);
+    ev.HasUsage := True;
+    ev.Usage := FUsage;
+    SendEvent(ev);
+  end;
+  EmitCtxOf(ContextStatsLocked);
+  SendTurnDone;
+  FUpdated := Now;
+end;
+
+procedure TAgent.EmitStop;
+begin
+  SendEvent(EventNotice(Tr('已停止。本轮已产生的工具结果保留在对话里，可以继续追问。', 'Stopped. Tool results from this turn are kept in the conversation; you can keep asking.')));
+  SendTurnDone;
+  FUpdated := Now;
+end;
+
+end.

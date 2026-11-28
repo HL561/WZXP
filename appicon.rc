@@ -1,0 +1,23 @@
+/* WZX 资源脚本。
+   fpcres 编成 appicon.res，由 wzxp.lpr 里的 {$R appicon.res} 链进 exe：
+   - MAINICON 这个名字是 Windows 认的「程序图标」，资源管理器/任务栏都取它；
+   - LCL 运行期也按这个名字加载，见 wxui.pas 的 ApplyAppIcon。
+   - WXBRIDGE 是给 XP 用的本地 TLS 桥（Go 1.10 编译，XP SP3 能跑）。
+     XP 的 schannel 只到 TLS 1.0，直连现代 API 必报 12157，必须靠桥绕开。
+     把桥嵌进 exe，用户只拷一个 wzxp.exe 也能用；运行时由
+     wxhttp.BridgeExePath 释放到 %LOCALAPPDATA%\WZX\wxtlsbridge.exe。
+   - WXQR 是「关于」窗口里那张打赏二维码，**打包前做过简单加密**
+     （中间分开对调 + 逆序）。运行时 wxdialogs 从资源里读出来
+     解密再交给 PNG 解码器，所以 exe 里直接搜 PNG 头是搜不到的。
+   - WXHELP / WXHELP_EN 是「关于」窗口里「使用说明」按钮打开的那份纯文本
+     （UTF-8）：使用说明 + 设置窗口参数说明，不含上下文拼接/折叠那两份机制文档。
+     分别由 assets/help.txt（中文）与 assets/help_en.txt（英文）编入；
+     wxdialogs 按当前界面语言（gLangEn）选一个，用 ReadRcDataResource 读出来展示。
+
+   注意别改回 wzx.rc / wzx.res：lazbuild 每次构建都会重写
+   `<工程名>.res`，图标会被它那个 16x16 默认图顶掉。 */
+MAINICON ICON "icon.ico"
+WXBRIDGE RCDATA "bridge/wxtlsbridge.exe"
+WXQR RCDATA "assets/wx.enc"
+WXHELP RCDATA "assets/help.txt"
+WXHELP_EN RCDATA "assets/help_en.txt"

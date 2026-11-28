@@ -1,0 +1,27 @@
+# 换行统一由本文件决定，不跟随各人机器上的 core.autocrlf 设置
+* text=auto eol=lf
+
+# Shell 脚本必须 LF：CRLF 会让 MSYS/Git Bash 把 #!/bin/sh\r 当成解释器名
+*.sh   text eol=lf
+*.bat  text eol=crlf
+
+# 源码
+*.pas  text eol=lf
+*.lpr  text eol=lf
+*.lpi  text eol=crlf
+*.go   text eol=lf
+*.py   text eol=lf
+*.rc   text eol=crlf
+*.nsi  text eol=crlf
+*.md   text eol=lf
+*.json text eol=lf
+
+# 二进制：不做任何换行转换，也不要尝试文本 diff
+*.exe  binary
+*.ico  binary
+*.png  binary
+*.bmp  binary
+*.res  binary
+*.crt  binary
+*.enc  binary
+*.a    binary

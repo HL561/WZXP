@@ -1,0 +1,12 @@
+{
+  "userModified": true,
+  "name": "技能发现神器-FindSkills-WB",
+  "installedAt": 1795173105178,
+  "source": "marketplace",
+  "version": "2.2.0",
+  "skillId": "skill_2117198680228048896",
+  "pay_mode": 0,
+  "description_zh": "当用户想找/搜/推荐/安装一个能干某事的 skill 时触发：有没有能做 X 的 skill、找/推荐/安装 skill、哪个技能能做 X。不绑定特定机器与路径：先现场探测平台、可用工具与技能目录，扫已装技能，再同时检索国内三个技能市场（SkillHub 关键词检索、ClawHub 搜索、魔搭 ModelScope 技能中心，均含实测可用的正文获取方式）与国外源（skills.sh、GitHub API），去重合并跨源副本后按平台做 L1/L2 安全扫描，再按 0–100 健康分排序，给出可执行的安装方式（取正文 → 用现有工具落盘到探测到的技能目录，不跑任何远程安装脚本）。",
+  "description_en": "Trigger when the user wants to find/search/recommend/install a skill. Probes the runtime (OS, available tools, skill directories) first so it works on any machine, scans installed skills, then searches BOTH domestic marketplaces (SkillHub, ClawHub, ModelScope — with verified content-fetch endpoints) and overseas sources (skills.sh, GitHub API); dedupes cross-marketplace copies; runs a platform-aware L1/L2 security scan BEFORE scoring on a 0-100 health scale; and gives concrete install steps that use whatever tools are actually available, never piping remote scripts to a shell.",
+  "iconSource": "letter:auto"
+}

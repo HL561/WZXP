@@ -1,0 +1,1 @@
+占位：mock/logs 必须存在（check-*.sh 会在起服务前先截断 mock_req.log）。
