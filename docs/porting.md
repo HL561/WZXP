@@ -1,6 +1,6 @@
 # Porting WZXP to macOS and Linux
 
-> This document records the plan and the effort estimate for turning the Windows build into something macOS and Linux can compile. The repository currently ships the Windows sources only (`src/`); the port is still being developed locally along these lines and will be published separately once it stabilises. Porting means removing the XP-only TLS bridge (the whole `bridge/` folder) and deleting the `WXBRIDGE` resource entry from `appicon.rc`.
+> This document records the plan and the effort estimate for turning the Windows build into something macOS and Linux can compile. The sources and build scripts in this repository target Windows (`src/`); the port is developed locally along these lines, and **prebuilt packages ship with the releases** (Linux x86_64 / i686, macOS x86_64). The ported sources themselves are not published separately yet. Porting means removing the XP-only TLS bridge (the whole `bridge/` folder) and deleting the `WXBRIDGE` resource entry from `appicon.rc`.
 
 [中文](移植说明.md) · **English**
 

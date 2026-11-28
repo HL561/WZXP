@@ -12,6 +12,23 @@ Current version **0.49** · single instance · MIT license. The original was a "
 
 ## 1. Quick start
 
+### Prebuilt downloads
+
+If you would rather not build it yourself, the [releases page](https://gitee.com/null_341_8794/wzxp/releases) has ready-made packages:
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| Windows | `WZXP-0.49-Setup.exe` | Installer, installs to `%LOCALAPPDATA%\Programs\WZXP`, no admin rights needed |
+| Windows | `WZXP-0.49-portable.zip` | Unzip and run; copying `wzxp.exe` alone also works |
+| Linux x86-64 | `wzxp-0.49-linux-x86_64.run` | Self-extracting installer, installs to `/opt/wzxp` |
+| Linux x86-64 | `wzxp-0.49-linux-x86_64.zip` | Portable: a single executable |
+| Linux i686 | `wzxp-0.49-linux-i686.run` / `wzxp-0.49-linux-i686.zip` | Same, 32-bit |
+| macOS x86_64 | `WZXP-0.49-macOS-x86_64.dmg` / `.zip` | Intel build; runs under Rosetta on Apple silicon |
+
+Detailed steps for Linux and macOS are in `INSTALL-Linux.txt` / `INSTALL-macOS.txt` inside those packages.
+
+> The platforms are not perfectly in step: the Windows build moves fastest. Linux and macOS are ported from the same codebase, so UI-level changes land one round later — "reasoning effort" and "thinking mode", for example, are currently Windows-only.
+
 1. Double-click `wzxp.exe` (on XP the built-in TLS bridge is started in the background automatically — see section 3).
 2. Open **Settings** in the sidebar and fill in the API key and model. The key is also read from the `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` environment variables.
 3. Type in the input box — **Enter sends, Shift+Enter inserts a newline**. The model can call local tools (with approval); replies are rendered as Markdown and can be selected and copied.
@@ -116,6 +133,8 @@ Paths can be overridden with `FPC=... LAZARUS=... ./build-fpc.sh` (`LAZARUS` mus
 
 Verify the output: `PE machine = 0x014c (i386)` and `Subsystem = 2 (Windows GUI)`; a `.stab` / `.stabstr` section means debug info slipped in.
 
+> The above is the Windows build. Linux (GTK2) and macOS (Cocoa) need the platform layer replaced first: the units that `uses Windows`, DPAPI key storage, registry probing and the XP-only TLS bridge each have a substitute. The itemised list is in [`docs/porting.md`](docs/porting.md). Build scripts for those platforms are not in this repository; prebuilt packages are on the releases page.
+
 Build pitfalls worth a glance before touching the configuration:
 
 - The LCL path must go into a response file (`lib/fpc.cfg`); on the command line fpc treats it as a relative path. Use Windows-style paths such as `C:/lazarus` in the response file, not `/c/lazarus`.
@@ -137,7 +156,7 @@ Package contents: `wzxp.exe`, `使用说明.txt` (Chinese user manual), `wzxp.ex
 
 **This README is not shipped in the package**: it contains build steps and source layout that are useless on a user's machine. The user-facing manual is `assets\使用说明.txt`, also embedded in the exe under "About → Help". It is `.txt` rather than `.md` because the target machine may be XP, where `.md` has no associated program while `.txt` opens in Notepad (the file carries a UTF-8 BOM, otherwise Notepad decodes it as GBK and shows garbage).
 
-The installer is **not code-signed**, so SmartScreen warns "unknown publisher" on first run after downloading; removing that requires buying a code-signing certificate. This repository ships no prebuilt binaries — build them as described above.
+The packages are **not code-signed**: on Windows SmartScreen warns "unknown publisher" on first run; on macOS Gatekeeper blocks the app once (right-click → Open, or `xattr -dr com.apple.quarantine`). Removing that properly requires a code-signing certificate for each platform. Prebuilt packages are on the [releases page](https://gitee.com/null_341_8794/wzxp/releases); you can also build as described above.
 
 ## 7. Source layout
 
@@ -157,7 +176,7 @@ A fake model for development without touching a real API, plus debug configs, is
 
 ## 8. Known limitations
 
-- Windows only; another platform needs a separate set of Win32 units.
+- Windows is the primary platform: features land on Windows first, and Linux / macOS are ported from the same code one round later. Prebuilt packages for both are on the releases page, but this source needs platform-layer work before it will compile there — see [`docs/porting.md`](docs/porting.md).
 - Theme switching maps existing controls from the old palette instead of rebuilding the UI; hand-written color values or third-party controls are not remapped.
 - GDI-rendered Chinese is slightly blurry at 125% scaling (an old LCL issue); functionality is unaffected.
 - Scheduled tasks have no background service: closing the program stops them, and reopening only catches up the most recent run. Approval is bypassed while they run.

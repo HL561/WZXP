@@ -12,6 +12,23 @@
 
 ## 1. 快速开始
 
+### 下载预编译包
+
+不想自己编译的话，[发行版页面](https://gitee.com/null_341_8794/wzxp/releases)有现成的包：
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows | `WZXP-0.49-Setup.exe` | 安装程序，装到 `%LOCALAPPDATA%\Programs\WZXP`，不要管理员权限 |
+| Windows | `WZXP-0.49-portable.zip` | 解压即用，只拷 `wzxp.exe` 也能跑 |
+| Linux x86-64 | `wzxp-0.49-linux-x86_64.run` | 自解压安装器，装到 `/opt/wzxp` |
+| Linux x86-64 | `wzxp-0.49-linux-x86_64.zip` | 绿色包，解压出单个可执行文件 |
+| Linux i686 | `wzxp-0.49-linux-i686.run` / `wzxp-0.49-linux-i686.zip` | 同上，32 位 |
+| macOS x86_64 | `WZXP-0.49-macOS-x86_64.dmg` / `.zip` | Intel 版；Apple 芯片上走 Rosetta |
+
+Linux 与 macOS 的详细步骤在包内的 `INSTALL-Linux.txt`、`INSTALL-macOS.txt`。
+
+> 各平台进度不完全同步：Windows 版迭代最快；Linux 与 macOS 由同一套代码移植而来，界面层改动会滞后一轮 —— 例如「推理强度」「思考模式」目前只在 Windows 版里有。
+
 1. 双击 `wzxp.exe`（XP 上会自动在后台拉起内置 TLS 桥，见第 3 节）。
 2. 点侧栏 **设置**，填 API Key 与模型；Key 也会从环境变量 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 读取。
 3. 在输入框写问题，**Enter 发送 / Shift+Enter 换行**。模型可调用本机工具（需审批），助手回答支持 Markdown 渲染、选中复制。
@@ -116,6 +133,8 @@ build.bat clean      :: 全量构建
 
 产物校验：`PE machine = 0x014c (i386)`、`Subsystem = 2 (Windows GUI)`；若出现 `.stab` / `.stabstr` 段说明误带了调试信息。
 
+> 以上是 Windows 构建。Linux（GTK2）与 macOS（Cocoa）要先替换平台层：`uses Windows` 的单元、DPAPI 存密钥、注册表探测、XP 专用 TLS 桥都有对应替代，逐项清单见 [`docs/移植说明.md`](docs/移植说明.md)。这两个平台的构建脚本不在本仓库，预编译包见发行版页面。
+
 构建配置踩过的坑，改配置前先扫一眼：
 
 - LCL 路径必须写进响应文件（`lib/fpc.cfg`），直接放在命令行会被 fpc 当成相对路径；响应文件里用 `C:/lazarus` 这样的 Windows 路径，不要用 `/c/lazarus`。
@@ -137,7 +156,7 @@ build.bat clean      :: 全量构建
 
 **本仓库的 README 不进发行包**：它含构建步骤与源码结构，装到用户机器上没用。用户向的说明是 `assets\使用说明.txt`，它也内嵌在 exe 的「关于 → 使用说明」里；用 `.txt` 而非 `.md`，是因为目标机器可能是 XP，那里 `.md` 没有关联程序，而 `.txt` 记事本就能开（文件带 UTF-8 BOM，否则记事本按 GBK 解会乱码）。
 
-安装包**未做代码签名**，从网上下载后首次运行会被 SmartScreen 提示「未知发布者」，要消掉得自己买代码签名证书。仓库不提供预编译二进制，请按上一节自行构建。
+安装包**未做代码签名**：Windows 上首次运行会被 SmartScreen 提示「未知发布者」；macOS 上会被 Gatekeeper 拦一次（右键 →「打开」，或 `xattr -dr com.apple.quarantine`）。要彻底消掉得买对应平台的代码签名证书。各平台的预编译包见[发行版页面](https://gitee.com/null_341_8794/wzxp/releases)，也可以按上一节自行构建。
 
 ## 7. 源码结构
 
@@ -157,7 +176,7 @@ build.bat clean      :: 全量构建
 
 ## 8. 已知限制
 
-- 只在 Windows 上运行；换平台要另写一份 Win32 相关单元。
+- 主开发平台是 Windows：新功能先上 Windows 版，Linux / macOS 由同一套代码移植、进度滞后一轮；两个平台的预编译包在发行版页面，源码本身要先做平台层改造才能在那边编，清单见 [`docs/移植说明.md`](docs/移植说明.md)。
 - 换主题是逐控件按旧色板映射，不重建界面；手写的色值或第三方控件不会被换掉。
 - GDI 渲染的中文在 125% 缩放下略糊（LCL 老问题），不影响功能。
 - 定时任务没有后台服务：关闭程序即停，重新打开只补最近一次；跑的时候审批自动放行。
