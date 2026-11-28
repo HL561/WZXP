@@ -18,8 +18,8 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows | `WZXP-0.49-Setup.exe` | 安装程序，装到 `%LOCALAPPDATA%\Programs\WZXP`，不要管理员权限 |
-| Windows | `WZXP-0.49-portable.zip` | 解压即用，只拷 `wzxp.exe` 也能跑 |
+| Windows x86-32 | `WZXP-0.49-Windows-x86_32-Setup.exe` | 安装程序，装到 `%LOCALAPPDATA%\Programs\WZXP`，不要管理员权限；64 位 Windows 同样能跑 |
+| Windows x86-32 | `WZXP-0.49-Windows-x86_32-portable.zip` | 解压即用，只拷 `wzxp.exe` 也能跑 |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.run` | 自解压安装器，装到 `/opt/wzxp` |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.zip` | 绿色包，解压出单个可执行文件 |
 | Linux i686 | `wzxp-0.49-linux-i686.run` / `wzxp-0.49-linux-i686.zip` | 同上，32 位 |
@@ -149,8 +149,8 @@ build.bat clean      :: 全量构建
 
 | 文件 | 说明 |
 | --- | --- |
-| `WZXP-<版本>-Setup.exe` | 安装程序（NSIS）。装到 `%LOCALAPPDATA%\Programs\WZXP`，按用户安装、不要管理员权限；建开始菜单项和桌面快捷方式（完成页可勾选），写卸载项；卸载时会问一句要不要删 `.wzxp`（配置 / 会话 / 记忆 / 技能） |
-| `WZXP-<版本>-portable.zip` | 解压即用，根目录 `WZXP-<版本>\`，内容与安装包 payload 完全一致 |
+| `WZXP-<版本>-Windows-x86_32-Setup.exe` | 安装程序（NSIS）。装到 `%LOCALAPPDATA%\Programs\WZXP`，按用户安装、不要管理员权限；建开始菜单项和桌面快捷方式（完成页可勾选），写卸载项；卸载时会问一句要不要删 `.wzxp`（配置 / 会话 / 记忆 / 技能） |
+| `WZXP-<版本>-Windows-x86_32-portable.zip` | 解压即用，根目录 `WZXP-<版本>\`，内容与安装包 payload 完全一致 |
 
 包内构成：`wzxp.exe`、`使用说明.txt`、`wzxp.example.json`、`docs\设置项说明.md`、初始技能库 `.wzxp\skills\`（即本仓库 `skills\` 下那五个技能）。**不带** `wzxp.json`——程序首次运行会自己生成默认配置。老系统用的 TLS 桥已经以 RCDATA 内嵌在 `wzxp.exe` 里，运行时按需释放到 `%LOCALAPPDATA%\WZX\`，所以只拷一个 exe 也能跑。
 

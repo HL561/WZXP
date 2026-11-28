@@ -18,8 +18,8 @@ If you would rather not build it yourself, the [releases page](https://gitee.com
 
 | Platform | File | Notes |
 | --- | --- | --- |
-| Windows | `WZXP-0.49-Setup.exe` | Installer, installs to `%LOCALAPPDATA%\Programs\WZXP`, no admin rights needed |
-| Windows | `WZXP-0.49-portable.zip` | Unzip and run; copying `wzxp.exe` alone also works |
+| Windows x86-32 | `WZXP-0.49-Windows-x86_32-Setup.exe` | Installer, installs to `%LOCALAPPDATA%\Programs\WZXP`, no admin rights needed; runs on 64-bit Windows too |
+| Windows x86-32 | `WZXP-0.49-Windows-x86_32-portable.zip` | Unzip and run; copying `wzxp.exe` alone also works |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.run` | Self-extracting installer, installs to `/opt/wzxp` |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.zip` | Portable: a single executable |
 | Linux i686 | `wzxp-0.49-linux-i686.run` / `wzxp-0.49-linux-i686.zip` | Same, 32-bit |
@@ -149,8 +149,8 @@ The installer and portable ZIP are produced locally by the author; **the packagi
 
 | File | Description |
 | --- | --- |
-| `WZXP-<version>-Setup.exe` | NSIS installer. Installs to `%LOCALAPPDATA%\Programs\WZXP` per user without administrator rights; creates Start menu and desktop shortcuts (optional on the finish page) and an uninstall entry; on uninstall it asks whether to delete `.wzxp` (config / sessions / memory / skills) |
-| `WZXP-<version>-portable.zip` | Unzip and run; root folder `WZXP-<version>\`, identical to the installer payload |
+| `WZXP-<version>-Windows-x86_32-Setup.exe` | NSIS installer. Installs to `%LOCALAPPDATA%\Programs\WZXP` per user without administrator rights; creates Start menu and desktop shortcuts (optional on the finish page) and an uninstall entry; on uninstall it asks whether to delete `.wzxp` (config / sessions / memory / skills) |
+| `WZXP-<version>-Windows-x86_32-portable.zip` | Unzip and run; root folder `WZXP-<version>\`, identical to the installer payload |
 
 Package contents: `wzxp.exe`, `使用说明.txt` (Chinese user manual), `wzxp.example.json`, `docs\设置项说明.md` and the initial skill library under `.wzxp\skills\` (the five skills in this repository's `skills\`). **No** `wzxp.json` — the program generates a default config on first run. The TLS bridge for old systems is embedded in `wzxp.exe` as an RCDATA resource and extracted to `%LOCALAPPDATA%\WZX\` on demand, so copying a single exe is enough.
 
