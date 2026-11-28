@@ -27,6 +27,21 @@ If you would rather not build it yourself, the [releases page](https://gitee.com
 
 Detailed steps for Linux and macOS are in `INSTALL-Linux.txt` / `INSTALL-macOS.txt` inside those packages.
 
+Each release also ships a `SHA256SUMS.txt` — check it before installing:
+
+| File | SHA-256 |
+| --- | --- |
+| `WZXP-0.49-Windows-x86_32-Setup.exe` | `27c04646edffc5c9735e55c90c90bfcb6719460fc2b26b84730d6ce70c29315c` |
+| `WZXP-0.49-Windows-x86_32-portable.zip` | `4fce3188a17b627fdc31cfaeb8c32e91794e391d54712b62aaa72a58eb3474de` |
+| `wzxp-0.49-linux-x86_64.run` | `532f0d6a453a06dda7733462582c511a282aee76dc8b379a2f283bd53fefa6da` |
+| `wzxp-0.49-linux-x86_64.zip` | `5a6177fc72f434b63a23a153a2b6c2c9f5979678b8daa4917c604618c6fd995b` |
+| `wzxp-0.49-linux-i686.run` | `16011cf00a0927364ed7cfa7f358ee4e91988f7b98ffabe083de8aadc22f9cf2` |
+| `wzxp-0.49-linux-i686.zip` | `ed54bd3711bc133dff76d2f5b607ae72b36d38388e14e8e2cee5d0d203c3990f` |
+| `WZXP-0.49-macOS-x86_64.dmg` | `94f02467878065de87c434a5aa4bbc1256e6b693ddb1ac731641e01e44aeb51c` |
+| `WZXP-0.49-macOS-x86_64.zip` | `ea2a56871d8bcd42f2efdca6c1427ca85cbbac1049b5d2105f3851de1c3a1ff7` |
+
+To verify: put the package and `SHA256SUMS.txt` in the same folder and run `sha256sum -c SHA256SUMS.txt` (on macOS `shasum -a 256 -c`). On Windows use `certutil -hashfile <file> SHA256` or PowerShell `Get-FileHash`. A mismatch means the download broke or the file was altered — just download it again.
+
 > The platforms are not perfectly in step: the Windows build moves fastest. Linux and macOS are ported from the same codebase, so UI-level changes land one round later — "reasoning effort" and "thinking mode", for example, are currently Windows-only.
 
 1. Double-click `wzxp.exe` (on XP the built-in TLS bridge is started in the background automatically — see section 3).

@@ -27,6 +27,21 @@
 
 Linux 与 macOS 的详细步骤在包内的 `INSTALL-Linux.txt`、`INSTALL-macOS.txt`。
 
+发行版里还带一份 `SHA256SUMS.txt`，下完先核对一下再装：
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `WZXP-0.49-Windows-x86_32-Setup.exe` | `27c04646edffc5c9735e55c90c90bfcb6719460fc2b26b84730d6ce70c29315c` |
+| `WZXP-0.49-Windows-x86_32-portable.zip` | `4fce3188a17b627fdc31cfaeb8c32e91794e391d54712b62aaa72a58eb3474de` |
+| `wzxp-0.49-linux-x86_64.run` | `532f0d6a453a06dda7733462582c511a282aee76dc8b379a2f283bd53fefa6da` |
+| `wzxp-0.49-linux-x86_64.zip` | `5a6177fc72f434b63a23a153a2b6c2c9f5979678b8daa4917c604618c6fd995b` |
+| `wzxp-0.49-linux-i686.run` | `16011cf00a0927364ed7cfa7f358ee4e91988f7b98ffabe083de8aadc22f9cf2` |
+| `wzxp-0.49-linux-i686.zip` | `ed54bd3711bc133dff76d2f5b607ae72b36d38388e14e8e2cee5d0d203c3990f` |
+| `WZXP-0.49-macOS-x86_64.dmg` | `94f02467878065de87c434a5aa4bbc1256e6b693ddb1ac731641e01e44aeb51c` |
+| `WZXP-0.49-macOS-x86_64.zip` | `ea2a56871d8bcd42f2efdca6c1427ca85cbbac1049b5d2105f3851de1c3a1ff7` |
+
+校验办法：Linux / macOS 把包和 `SHA256SUMS.txt` 放同一目录，`sha256sum -c SHA256SUMS.txt`（macOS 用 `shasum -a 256 -c`）；Windows 用 `certutil -hashfile 文件名 SHA256` 或 PowerShell 的 `Get-FileHash`。对不上说明下载中断或被改过，重下即可。
+
 > 各平台进度不完全同步：Windows 版迭代最快；Linux 与 macOS 由同一套代码移植而来，界面层改动会滞后一轮 —— 例如「推理强度」「思考模式」目前只在 Windows 版里有。
 
 1. 双击 `wzxp.exe`（XP 上会自动在后台拉起内置 TLS 桥，见第 3 节）。
