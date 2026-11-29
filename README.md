@@ -10,9 +10,9 @@
 
 ---
 
-![WZXP 主界面](docs/images/ui-main.png)
+![WZXP 对话界面](docs/images/ui-chat.png)
 
-<p align="center"><sub>主界面：左侧是会话列表与设置入口，中间是欢迎页和几个常用指令，底部是输入框与运行状态；界面按自绘画布排版，XP 到 Windows 11 上长得一样。</sub></p>
+<p align="center"><sub>一次真实会话：模型调用 shell 工具检查 U 盘文件系统（17.5 秒），把结果整理成表格，并给出下一步建议。左侧是会话列表，底部状态栏有上下文占比、缓存命中与 token 用量。</sub></p>
 
 ## 1. 快速开始
 
