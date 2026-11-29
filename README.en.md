@@ -12,7 +12,7 @@ Current version **0.49** · single instance · MIT license. The original was a "
 
 ![WZXP conversation view](docs/images/ui-chat.png)
 
-<p align="center"><sub>A real session: the model calls the shell tool to inspect a USB drive's filesystem (17.5 s), lays the result out as a table, and suggests the next step. Sessions on the left; context usage, cache hits and token counts in the status bar.</sub></p>
+<p align="center"><sub>A real session: the model calls the shell tool to inspect a USB drive's filesystem (17.5 s), lays the result out as a table, and suggests the next step. Sessions on the left; context usage, cache hits and token counts in the status bar. (Session titles and folder paths are pixelated.)</sub></p>
 
 ## 1. Quick start
 
