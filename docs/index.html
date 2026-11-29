@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WZXP · 为老旧系统而做的桌面 AI 客户端</title>
+<meta name="description" content="WZXP 是一个用 Lazarus/FPC 原生编译的桌面 AI 客户端：单个 exe、无运行时依赖，Windows XP SP3 起可运行。">
+<meta property="og:title" content="WZXP · 桌面 AI 客户端">
+<meta property="og:description" content="单个 exe、无运行时依赖，Windows XP SP3 起可运行。">
+<meta property="og:image" content="images/ui-chat.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d9541f'/%3E%3Ctext x='16' y='23' font-family='Georgia,serif' font-size='19' font-weight='700' fill='%23fff8ee' text-anchor='middle'%3EW%3C/text%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#f5f0e6; --panel:#fffdf8; --ink:#1f1b16; --muted:#6b6153;
+  --line:#e2d7c4; --line-soft:#ece3d3; --accent:#d9541f; --accent-soft:#f8e7d3;
+  --code:#f3ecdf; --radius:14px;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:16px/1.7 "Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+}
+a{color:var(--accent); text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:980px; margin:0 auto; padding:0 22px}
+code,kbd{font-family:"Cascadia Mono",Consolas,"Courier New",monospace; font-size:.9em}
+code{background:var(--code); padding:.12em .4em; border-radius:5px}
+
+/* 语言切换 */
+html[data-lang="zh"] .en{display:none}
+html[data-lang="en"] .zh{display:none}
+
+/* 顶栏 */
+.nav{position:sticky; top:0; z-index:9; background:rgba(245,240,230,.92);
+  backdrop-filter:saturate(120%) blur(8px); border-bottom:1px solid var(--line-soft)}
+.nav .wrap{display:flex; align-items:center; gap:16px; height:58px}
+.brand{display:flex; align-items:center; gap:9px; font-weight:700; letter-spacing:.02em; color:var(--ink)}
+.brand:hover{text-decoration:none}
+.logo{width:27px; height:27px; border-radius:7px; background:var(--accent); color:#fff8ee;
+  display:grid; place-items:center; font:700 16px/1 Georgia,serif}
+.nav nav{margin-left:auto; display:flex; align-items:center; gap:20px; font-size:14.5px}
+.nav nav a{color:var(--muted)}
+.nav nav a:hover{color:var(--ink); text-decoration:none}
+#lang{border:1px solid var(--line); background:var(--panel); color:var(--ink);
+  font:inherit; font-size:13.5px; padding:4px 12px; border-radius:999px; cursor:pointer}
+#lang:hover{border-color:var(--accent); color:var(--accent)}
+
+/* 首屏 */
+.hero{padding:66px 0 10px; text-align:center}
+.hero h1{margin:0 0 18px; font-size:clamp(28px,4.6vw,44px); line-height:1.25; letter-spacing:-.01em}
+.hero h1 em{font-style:normal; color:var(--accent)}
+.lead{max-width:660px; margin:0 auto 26px; color:var(--muted); font-size:17px}
+.cta{display:flex; gap:12px; justify-content:center; flex-wrap:wrap}
+.btn{display:inline-block; padding:11px 22px; border-radius:999px; border:1px solid var(--line);
+  background:var(--panel); color:var(--ink); font-size:15px; font-weight:600}
+.btn:hover{text-decoration:none; border-color:var(--accent); color:var(--accent)}
+.btn.primary{background:var(--accent); border-color:var(--accent); color:#fff8ee}
+.btn.primary:hover{filter:brightness(1.06); color:#fff8ee}
+.meta{margin:20px 0 0; color:var(--muted); font-size:13.5px; letter-spacing:.01em}
+.meta span{white-space:nowrap}
+
+/* 截图 */
+figure{margin:34px 0 8px; text-align:center}
+figure img{max-width:100%; height:auto; border:1px solid var(--line); border-radius:12px;
+  box-shadow:0 18px 40px -22px rgba(31,27,22,.45)}
+figcaption{margin-top:12px; color:var(--muted); font-size:13px}
+
+/* 区块 */
+section{padding:52px 0}
+h2{font-size:22px; margin:0 0 22px; letter-spacing:-.01em}
+h2 small{display:block; font-size:13px; font-weight:400; color:var(--muted); letter-spacing:0}
+
+/* 特性 */
+.grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(268px,1fr)); gap:16px}
+.card{background:var(--panel); border:1px solid var(--line-soft); border-radius:var(--radius); padding:20px 20px 18px}
+.card h3{margin:0 0 7px; font-size:15.5px}
+.card h3 .dot{display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent);
+  margin-right:8px; vertical-align:2px}
+.card p{margin:0; color:var(--muted); font-size:14.2px; line-height:1.65}
+
+/* 下载 */
+.mirrors{display:flex; gap:12px; flex-wrap:wrap; margin:0 0 22px}
+table{width:100%; border-collapse:collapse; font-size:14.5px; background:var(--panel);
+  border:1px solid var(--line-soft); border-radius:var(--radius); overflow:hidden}
+th,td{padding:11px 14px; text-align:left; border-bottom:1px solid var(--line-soft)}
+th{background:var(--accent-soft); font-weight:600; font-size:13.5px}
+tr:last-child td{border-bottom:0}
+td:first-child{white-space:nowrap; font-weight:600}
+.note{margin-top:14px; color:var(--muted); font-size:13.5px}
+
+/* 代码 */
+pre{margin:0; background:var(--panel); border:1px solid var(--line-soft); border-radius:var(--radius);
+  padding:16px 18px; overflow-x:auto; font-size:13.8px; line-height:1.75}
+pre code{background:none; padding:0}
+
+/* 页脚 */
+footer{border-top:1px solid var(--line-soft); padding:26px 0 44px; color:var(--muted); font-size:13.5px}
+footer .wrap{display:flex; gap:16px; flex-wrap:wrap; justify-content:space-between}
+footer a{color:var(--muted); text-decoration:underline}
+@media (max-width:560px){
+  .nav nav{gap:14px; font-size:13.5px}
+  .nav nav a.hide-s{display:none}
+  .hero{padding-top:44px}
+  section{padding:40px 0}
+}
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="./"><span class="logo">W</span>WZXP</a>
+    <nav>
+      <a href="#features"><span class="zh">特性</span><span class="en">Features</span></a>
+      <a href="#download"><span class="zh">下载</span><span class="en">Download</span></a>
+      <a class="hide-s" href="https://github.com/HL561/WZXP/blob/master/docs/settings.md"><span class="zh">文档</span><span class="en">Docs</span></a>
+      <button id="lang" type="button">EN</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+
+    <section class="hero">
+      <h1>
+        <span class="zh">为<em>老旧系统</em>而做的桌面 AI 客户端</span>
+        <span class="en">A desktop AI client built for <em>old systems</em></span>
+      </h1>
+      <p class="lead">
+        <span class="zh">单个可执行文件，无运行时依赖，双击就能跑。从 Windows XP SP3 到 Windows 11，同一个 exe，界面长得一样。</span>
+        <span class="en">One executable, no runtime dependencies, double-click and it runs. The same exe from Windows XP SP3 to Windows 11, with an identical interface.</span>
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="#download"><span class="zh">下载 v0.49</span><span class="en">Download v0.49</span></a>
+        <a class="btn" href="https://github.com/HL561/WZXP"><span class="zh">查看源码</span><span class="en">View source</span></a>
+      </div>
+      <p class="meta">
+        <span>v0.49</span> · <span>MIT</span> · <span><span class="zh">单个 exe 6.5 MB</span><span class="en">6.5 MB single exe</span></span> ·
+        <span>Windows XP SP3+ / Linux / macOS</span>
+      </p>
+    </section>
+
+    <figure>
+      <img src="images/ui-chat.png" alt="WZXP 主界面" width="720" height="489">
+      <figcaption>
+        <span class="zh">一次真实会话：模型调用 shell 工具检查 U 盘文件系统，结果整理成表格，再给出下一步建议。（会话标题与路径已打码）</span>
+        <span class="en">A real session: the model calls the shell tool to inspect a USB drive, lays the result out as a table and suggests the next step. (Titles and paths pixelated.)</span>
+      </figcaption>
+    </figure>
+
+    <section id="features">
+      <h2><span class="zh">它解决什么问题</span><span class="en">What it solves</span>
+        <small><span class="zh">起因很具体：在 XP 上维护机器时，浏览器打不开现代 AI 站点，老 TLS 也连不上新接口。</span><span class="en">The motivation was concrete: on an XP machine, browsers could not open modern AI sites, and old TLS stacks could not reach modern APIs.</span></small>
+      </h2>
+      <div class="grid">
+        <div class="card">
+          <h3><span class="dot"></span><span class="zh">单文件运行</span><span class="en">Single file</span></h3>
+          <p><span class="zh">Lazarus + FPC 原生编译，约 6.5 MB，不装 .NET、不装运行库。拷一个 <code>wzxp.exe</code> 过去就能用，帮助与 TLS 桥都内嵌在 exe 里。</span>
+             <span class="en">Natively compiled with Lazarus + FPC, about 6.5 MB. No .NET, no runtime. Copy <code>wzxp.exe</code> and go — help text and the TLS bridge are embedded.</span></p>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span><span class="zh">老系统友好</span><span class="en">Old-system friendly</span></h3>
+          <p><span class="zh">编译目标是 32 位 <code>i386-win32</code>，64 位系统照样跑。界面是自绘画布排版，不依赖系统控件外观，XP 到 11 显示一致。</span>
+             <span class="en">Built for 32-bit <code>i386-win32</code>, runs fine on 64-bit Windows too. The UI is drawn on a self-painted canvas, so it looks the same from XP to 11.</span></p>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span><span class="zh">真能在本机干活</span><span class="en">Does real work</span></h3>
+          <p><span class="zh">模型可以调用本机的 shell、文件与 Win32 工具，每一步执行前都要你点同意。权限分「标准用户」与「管理员」两档。</span>
+             <span class="en">The model can drive local shell, file and Win32 tools, and every step needs your approval. Two permission levels: standard user and administrator.</span></p>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span><span class="zh">长对话不爆上下文</span><span class="en">Long sessions, folded</span></h3>
+          <p><span class="zh">历史自动折叠成摘要，状态栏实时显示上下文占比、缓存命中率与 token 用量，什么时候该开新会话一眼看得出。</span>
+             <span class="en">History is folded into summaries automatically; the status bar shows context usage, cache-hit rate and token counts, so you know when to start fresh.</span></p>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span><span class="zh">技能与记忆</span><span class="en">Skills and memory</span></h3>
+          <p><span class="zh">技能放在 <code>.wzxp\skills\</code>，按需加载、不占上下文；跨会话记忆让你不用每次重讲背景。</span>
+             <span class="en">Skills live in <code>.wzxp\skills\</code> and load on demand, so they cost no context. Cross-session memory means you stop re-explaining yourself.</span></p>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span><span class="zh">可扩展</span><span class="en">Extensible</span></h3>
+          <p><span class="zh">支持 MCP 接外部工具与数据源，也能通过 CDP 驱动浏览器，把「打开网页、点按钮、读结果」这条路走通。</span>
+             <span class="en">Connects to external tools and data sources over MCP, and can drive a browser over CDP for open-page, click, read-result workflows.</span></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <h2><span class="zh">下载</span><span class="en">Download</span>
+        <small><span class="zh">两个平台各发一份，文件与 SHA-256 完全一致，就近下载。</span><span class="en">Two mirrors, identical files and SHA-256. Pick the closer one.</span></small>
+      </h2>
+      <div class="mirrors">
+        <a class="btn primary" href="https://github.com/HL561/WZXP/releases/tag/v0.49">GitHub Releases</a>
+        <a class="btn" href="https://gitee.com/null_341_8794/wzxp/releases">Gitee <span class="zh">发行版</span><span class="en">releases</span></a>
+        <a class="btn" href="https://github.com/HL561/WZXP/releases/download/v0.49/SHA256SUMS.txt">SHA256SUMS.txt</a>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th><span class="zh">平台</span><span class="en">Platform</span></th>
+            <th><span class="zh">文件</span><span class="en">File</span></th>
+            <th><span class="zh">说明</span><span class="en">Notes</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Windows x86-32</td>
+            <td><code>WZXP-0.49-Windows-x86_32-Setup.exe</code><br><span class="note">2.6 MB</span></td>
+            <td><span class="zh">安装程序，装到 <code>%LOCALAPPDATA%\Programs\WZXP</code>，不需要管理员权限；64 位 Windows 同样能跑。</span>
+                <span class="en">Per-user installer, no admin rights, installs to <code>%LOCALAPPDATA%\Programs\WZXP</code>; runs on 64-bit Windows too.</span></td>
+          </tr>
+          <tr>
+            <td>Windows x86-32</td>
+            <td><code>WZXP-0.49-Windows-x86_32-portable.zip</code><br><span class="note">2.8 MB</span></td>
+            <td><span class="zh">解压即用的绿色包，只拷 <code>wzxp.exe</code> 也能跑。</span>
+                <span class="en">Portable zip. Copying <code>wzxp.exe</code> alone is enough.</span></td>
+          </tr>
+          <tr>
+            <td>Linux x86-64</td>
+            <td><code>wzxp-0.49-linux-x86_64.run</code><br><span class="note">2.5 MB</span></td>
+            <td><span class="zh">自解压安装器，装到 <code>/opt/wzxp</code>，并软链到 <code>/usr/local/bin/wzxp</code>。装前可先跑 <code>--check</code> 检查 GTK2 等依赖。</span>
+                <span class="en">Self-extracting installer to <code>/opt/wzxp</code>, symlinked into <code>/usr/local/bin</code>. Run <code>--check</code> first to verify GTK2 and friends.</span></td>
+          </tr>
+          <tr>
+            <td>Linux i686</td>
+            <td><code>wzxp-0.49-linux-i686.run</code> / <code>.zip</code><br><span class="note">2.3 MB / 2.3 MB</span></td>
+            <td><span class="zh">32 位版本，同一台机器只装一个架构。</span>
+                <span class="en">32-bit build. Install only one architecture per machine.</span></td>
+          </tr>
+          <tr>
+            <td>macOS x86-64</td>
+            <td><code>WZXP-0.49-macOS-x86_64.dmg</code> / <code>.zip</code><br><span class="note">6.2 MB / 4.6 MB</span></td>
+            <td><span class="zh">Intel 构建；Apple 芯片上走 Rosetta。包未签名，首次打开需右键「打开」。</span>
+                <span class="en">Intel build; runs under Rosetta on Apple silicon. Not code-signed — right-click, Open on first launch.</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="note">
+        <span class="zh">下完建议先核对：Linux / macOS 用 <code>sha256sum -c SHA256SUMS.txt</code>（macOS 用 <code>shasum -a 256 -c</code>），Windows 用 <code>Get-FileHash</code>。</span>
+        <span class="en">Verify after download: <code>sha256sum -c SHA256SUMS.txt</code> on Linux (or <code>shasum -a 256 -c</code> on macOS), <code>Get-FileHash</code> on Windows.</span>
+      </p>
+    </section>
+
+    <section id="start">
+      <h2><span class="zh">三步开始</span><span class="en">Three steps</span></h2>
+      <pre><code><span class="zh"># 1. 下载对应平台的包（Windows 双击安装，Linux/macOS 见下）
+sh wzxp-0.49-linux-x86_64.run --check
+sh wzxp-0.49-linux-x86_64.run
+
+# 2. 打开 WZXP，点左侧「设置」，填 API Key 与模型
+#    Key 也可以从环境变量读取：DEEPSEEK_API_KEY / OPENAI_API_KEY
+
+# 3. 在输入框提问，Enter 发送，Shift+Enter 换行</span><span class="en"># 1. Grab the package for your platform
+sh wzxp-0.49-linux-x86_64.run --check
+sh wzxp-0.49-linux-x86_64.run
+
+# 2. Open WZXP, click Settings on the left, fill in the API key and model
+#    The key is also read from DEEPSEEK_API_KEY / OPENAI_API_KEY
+
+# 3. Ask something. Enter sends, Shift+Enter adds a line</span></code></pre>
+    </section>
+
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>
+      <span class="zh">MIT 许可 · 由独立开发者维护</span><span class="en">MIT licensed · maintained by an independent developer</span>
+    </div>
+    <div>
+      <a href="https://github.com/HL561/WZXP">GitHub</a> ·
+      <a href="https://gitee.com/null_341_8794/wzxp">Gitee</a> ·
+      <a href="https://github.com/HL561/WZXP/blob/master/README.md">README</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var html = document.documentElement;
+  var btn = document.getElementById('lang');
+  function apply(lang) {
+    html.setAttribute('data-lang', lang);
+    html.setAttribute('lang', lang === 'en' ? 'en' : 'zh-CN');
+    btn.textContent = lang === 'en' ? '中文' : 'EN';
+    try { localStorage.setItem('wzxp-lang', lang); } catch (e) {}
+  }
+  var saved = null;
+  try { saved = localStorage.getItem('wzxp-lang'); } catch (e) {}
+  apply(saved === 'en' ? 'en' : 'zh');
+  btn.addEventListener('click', function () {
+    apply(html.getAttribute('data-lang') === 'en' ? 'zh' : 'en');
+  });
+})();
+</script>
+</body>
+</html>
