@@ -81,12 +81,18 @@ h2 small{display:block; font-size:13px; font-weight:400; color:var(--muted); let
 
 /* 下载 */
 .mirrors{display:flex; gap:12px; flex-wrap:wrap; margin:0 0 22px}
+.table-wrap{overflow-x:auto; -webkit-overflow-scrolling:touch; border:1px solid var(--line-soft); border-radius:var(--radius); background:var(--panel)}
+.table-wrap table{border:0; border-radius:0; min-width:660px}
 table{width:100%; border-collapse:collapse; font-size:14.5px; background:var(--panel);
-  border:1px solid var(--line-soft); border-radius:var(--radius); overflow:hidden}
-th,td{padding:11px 14px; text-align:left; border-bottom:1px solid var(--line-soft)}
+  border:1px solid var(--line-soft); border-radius:var(--radius); overflow:hidden; table-layout:fixed}
+th,td{padding:11px 14px; text-align:left; border-bottom:1px solid var(--line-soft); vertical-align:top}
 th{background:var(--accent-soft); font-weight:600; font-size:13.5px}
 tr:last-child td{border-bottom:0}
-td:first-child{white-space:nowrap; font-weight:600}
+td:first-child{white-space:nowrap; font-weight:600; width:15%}
+td:nth-child(2){width:38%}
+td:nth-child(2) code{display:inline; word-break:break-all; font-size:12.9px; line-height:1.6;
+  background:none; padding:0; color:var(--ink); font-weight:600}
+td .note{display:block; margin:3px 0 0; font-size:12.5px; font-weight:400}
 .note{margin-top:14px; color:var(--muted); font-size:13.5px}
 
 /* 代码 */
@@ -99,7 +105,8 @@ footer{border-top:1px solid var(--line-soft); padding:26px 0 44px; color:var(--m
 footer .wrap{display:flex; gap:16px; flex-wrap:wrap; justify-content:space-between}
 footer a{color:var(--muted); text-decoration:underline}
 @media (max-width:560px){
-  .nav nav{gap:14px; font-size:13.5px}
+  .nav .wrap{height:auto; padding-top:10px; padding-bottom:10px; flex-wrap:wrap}
+  .nav nav{gap:14px; font-size:13.5px; flex-wrap:wrap; margin-left:0}
   .nav nav a.hide-s{display:none}
   .hero{padding-top:44px}
   section{padding:40px 0}
@@ -197,6 +204,7 @@ footer a{color:var(--muted); text-decoration:underline}
         <a class="btn" href="https://gitee.com/null_341_8794/wzxp/releases">Gitee <span class="zh">发行版</span><span class="en">releases</span></a>
         <a class="btn" href="https://github.com/HL561/WZXP/releases/download/v0.49/SHA256SUMS.txt">SHA256SUMS.txt</a>
       </div>
+      <div class="table-wrap">
       <table>
         <thead>
           <tr>
@@ -238,6 +246,7 @@ footer a{color:var(--muted); text-decoration:underline}
           </tr>
         </tbody>
       </table>
+      </div>
       <p class="note">
         <span class="zh">下完建议先核对：Linux / macOS 用 <code>sha256sum -c SHA256SUMS.txt</code>（macOS 用 <code>shasum -a 256 -c</code>），Windows 用 <code>Get-FileHash</code>。</span>
         <span class="en">Verify after download: <code>sha256sum -c SHA256SUMS.txt</code> on Linux (or <code>shasum -a 256 -c</code> on macOS), <code>Get-FileHash</code> on Windows.</span>
@@ -291,7 +300,10 @@ sh wzxp-0.49-linux-x86_64.run
   }
   var saved = null;
   try { saved = localStorage.getItem('wzxp-lang'); } catch (e) {}
-  apply(saved === 'en' ? 'en' : 'zh');
+  var fromUrl = null;
+  var m = /[?&]lang=(zh|en)/.exec(location.search);
+  if (m) fromUrl = m[1];
+  apply(fromUrl || (saved === 'en' ? 'en' : 'zh'));
   btn.addEventListener('click', function () {
     apply(html.getAttribute('data-lang') === 'en' ? 'zh' : 'en');
   });
