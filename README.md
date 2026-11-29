@@ -6,7 +6,7 @@
 
 当前版本 **0.49** · 单实例 · MIT 许可。原版是「本地 HTTP 服务 + 浏览器界面」，本版把 UI 换成真正的 LCL 窗口，工具循环、上下文折叠、技能、记忆、MCP、CDP 浏览器自动化、Win32 原生工具等子系统按原逻辑移植。
 
-**中文** · [English](README.en.md)
+**中文** · [English](README.en.md)　|　仓库镜像：[Gitee](https://gitee.com/null_341_8794/wzxp) · [GitHub](https://github.com/HL561/WZXP)
 
 ---
 
@@ -18,7 +18,10 @@
 
 ### 下载预编译包
 
-不想自己编译的话，[发行版页面](https://gitee.com/null_341_8794/wzxp/releases)有现成的包：
+不想自己编译的话，现成的包在两个平台各发了一份，文件与 SHA-256 完全一致，就近下载即可：
+
+- **国内** → [Gitee 发行版](https://gitee.com/null_341_8794/wzxp/releases)
+- **海外** → [GitHub Releases](https://github.com/HL561/WZXP/releases)
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |

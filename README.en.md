@@ -6,7 +6,7 @@
 
 Current version **0.49** · single instance · MIT license. The original was a "local HTTP service + browser UI"; this version replaces the UI with a real LCL window, while the tool loop, context folding, skills, memory, MCP, CDP browser automation and native Win32 tools are ported with the same logic.
 
-[中文说明](README.md) · **English**
+[中文说明](README.md) · **English**　|　Mirrors: [Gitee](https://gitee.com/null_341_8794/wzxp) · [GitHub](https://github.com/HL561/WZXP)
 
 ---
 
@@ -18,7 +18,10 @@ Current version **0.49** · single instance · MIT license. The original was a "
 
 ### Prebuilt downloads
 
-If you would rather not build it yourself, the [releases page](https://gitee.com/null_341_8794/wzxp/releases) has ready-made packages:
+If you would rather not build it yourself, the packages are published on two mirrors with identical files and identical SHA-256 checksums — pick the closer one:
+
+- **China** → [Gitee releases](https://gitee.com/null_341_8794/wzxp/releases)
+- **Everywhere else** → [GitHub Releases](https://github.com/HL561/WZXP/releases)
 
 | Platform | File | Notes |
 | --- | --- | --- |
