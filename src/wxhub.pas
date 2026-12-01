@@ -12,12 +12,12 @@ interface
 uses
   SysUtils, Classes, SyncObjs, fpjson, wxutil, wxtypes, wxjson, wxconfig,
   wxguard, wxcontext, wxprovider, wxtools, wxmemory, wxmemo, wxskills,
-  wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxi18n;
+  wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxi18n, wxvision;
 
 const
   memoBaseSubdir = '.wzxp/memo';
   memoLegacySubdir = '.wzx/memo';   // 改名前的老目录，只在读取时回落
-  versionText = '0.49';
+  versionText = '0.52';
 
 type
   { 一个会话槽：自己的工具注册表、工作目录、摘要记忆、Agent }
@@ -94,6 +94,11 @@ type
     Stream: TOptBool;
     ReadOnly: TOptBool;
     SkillsEnabled: TOptBool;
+    { 逐个技能的禁用名单（小写技能名）。Set_ = 本次提交带了名单，
+      空数组表示「一个都不禁用」。设置页保存时一定要带上，
+      否则禁用状态只活在内存里，重开软件就被清回「全部启用」。 }
+    SkillsDisabled: TStrArr;
+    SkillsDisabledSet: Boolean;
     MemoryEnabled: TOptBool;
     AutoMemo: TOptBool;
     { 记忆按需查询：true=不往 system 注入记忆块，false=每轮注入（旧行为） }
@@ -109,6 +114,14 @@ type
     CheckNode: TOptBool;
     CheckBash: TOptBool;
     KeepInTray: TOptBool;   // 关窗缩托盘继续运行（设置页）
+    { 图片上传开关与单张上限（KB）。0 = 用内置默认 300。
+      这两个值不只影响设置页：Apply 里要立刻写进 wxvision 的运行期变量，
+      下一条消息就按新上限压图，不用重启。 }
+    ImageEnabled: TOptBool;
+    ImageMaxKB: Integer;
+    { 视觉能力手动指派：''=不改，'auto'/'yes'/'no' = 写进配置。
+      用字符串而不是枚举：这个值要原样落盘，加一层转换只会多一处能写错的地方。 }
+    ImageVision: string;
   end;
 
   { 设置面板用的配置快照 }
@@ -155,6 +168,12 @@ type
     CheckNode: Boolean;
     CheckBash: Boolean;
     KeepInTray: Boolean;    // 关窗缩托盘继续运行
+    ImageEnabled: Boolean;
+    ImageMaxKB: Integer;
+    { 手动指派（vfUnknown = 自动）。自动判断的结果不放进快照：
+      它和「哪个模型」绑定，设置页自己按框里的模型名调 VisionFlagFor 取，
+      放进来只会多一份可能过期的副本。 }
+    ImageVision: TVisionFlag;
     GuardNote: string;
     Purposes: TStrArr;
     MemoDir: string;
@@ -229,6 +248,11 @@ type
     FCfgPath: string;
     FEngine: string;
     FProv: TProvider;
+    { 接口 /models 自报的视觉能力，只当「资料」存着。
+      读模型列表是**只读**动作：它不该改任何运行状态 —— 拉一次列表就把当前
+      模型的判定改掉，等于「看一眼就生效」，用户还没保存模型就变了。
+      真正拍板的是切换模型那一刻（Apply）：先查这张表，查不到再按模型名猜。 }
+    FVisionHints: TStringList;
     FReg: TRegistry;
     FSkills: TSkillStore;
     FMem: TMemoryStore;
@@ -329,6 +353,13 @@ type
     function IsKeepInTray: Boolean;
 
     { 配置 }
+    { 记下接口自报的视觉能力（设置页拉完模型列表后调）。
+      只存资料、不动当前状态 —— 见 FVisionHints 的注释。 }
+    procedure SetVisionHints(const models: TModelInfoArr);
+    { 按「接口自报 → 模型名 → 不确定」算出某个模型能不能看图。
+      切换模型（Apply）走这个函数；设置页也要用同一个口径显示提示，
+      所以对外公开，免得两处各写一套判定、显示出「界面说支持、实际不发图」。 }
+    function VisionFlagFor(const model: string): TVisionFlag;
     function ConfigSnapshot: TConfigSnapshot;
     function StateSnapshot: TStateSnapshot;
     { 当前会话的累计用量（整个会话，不限于本回合）；状态栏每秒取一次 }
@@ -408,6 +439,8 @@ begin
   Result.Stream := NoOpt;
   Result.ReadOnly := NoOpt;
   Result.SkillsEnabled := NoOpt;
+  SetLength(Result.SkillsDisabled, 0);
+  Result.SkillsDisabledSet := False;
   Result.MemoryEnabled := NoOpt;
   Result.AutoMemo := NoOpt;
   Result.MemoOnDemand := NoOpt;
@@ -422,6 +455,9 @@ begin
   Result.CheckNode := NoOpt;
   Result.CheckBash := NoOpt;
   Result.KeepInTray := NoOpt;
+  Result.ImageEnabled := NoOpt;
+  Result.ImageMaxKB := 0;
+  Result.ImageVision := '';
 end;
 
 function ShortDirName(const p: string): string;
@@ -562,6 +598,11 @@ constructor THub.Create(const cfg: TConfigFile; const cfgPath, engine: string;
 begin
   inherited Create;
   FMu := SyncObjs.TCriticalSection.Create;
+  { 名字不区分大小写：同一张列表里大小写可能不一致，用户手敲的模型名也未必
+    和接口返回的一字不差 }
+  FVisionHints := TStringList.Create;
+  FVisionHints.CaseSensitive := False;
+  FVisionHints.Sorted := False;
   FCfg := cfg;
   FCfgPath := cfgPath;
   FEngine := engine;
@@ -603,8 +644,51 @@ begin
     end;
   end;
   FSessions.Free;
+  FVisionHints.Free;
   FMu.Free;
   inherited Destroy;
+end;
+
+procedure THub.SetVisionHints(const models: TModelInfoArr);
+var
+  i: Integer;
+begin
+  if FVisionHints = nil then
+    Exit;
+  FMu.Enter;
+  try
+    FVisionHints.Clear;
+    for i := 0 to High(models) do
+      if TrimU(models[i].Name) <> '' then
+        FVisionHints.AddObject(LowerU(TrimU(models[i].Name)),
+          TObject(PtrInt(Ord(models[i].Vision))));
+  finally
+    FMu.Leave;
+  end;
+end;
+
+function THub.VisionFlagFor(const model: string): TVisionFlag;
+var
+  i: Integer;
+  key: string;
+begin
+  Result := vfUnknown;
+  key := LowerU(TrimU(model));
+  if key = '' then
+    Exit;
+  { FMu 是可重入的临界区，Apply 里已经持着锁也能再进来 }
+  FMu.Enter;
+  try
+    i := FVisionHints.IndexOf(key);
+    if i >= 0 then
+      Result := TVisionFlag(PtrInt(FVisionHints.Objects[i]));
+    { 接口没报（Unknown）或名字压根不在列表里（没拉过列表 / 手敲的私有模型名）
+      都回落到按名字猜。这条回落不能少：绝大多数用户从不点「读取模型列表」。 }
+    if Result = vfUnknown then
+      Result := ModelVisionFromName(key);
+  finally
+    FMu.Leave;
+  end;
 end;
 
 function THub.SessOf(const id: string): TSession;
@@ -1517,6 +1601,9 @@ begin
   Result.CheckNode := OptBoolOf(FCfg.CheckNode, True);
   Result.CheckBash := OptBoolOf(FCfg.CheckBash, True);
   Result.KeepInTray := OptBoolOf(FCfg.KeepInTray, True);
+  Result.ImageEnabled := OptBoolOf(FCfg.ImageEnabled, False);
+  Result.ImageMaxKB := SanitizeVisionKB(FCfg.ImageMaxKB);
+  Result.ImageVision := VisionModeOf(FCfg.ImageVision);
   n := 0;
   if FMem <> nil then
     n := FMem.Count;
@@ -1969,7 +2056,15 @@ begin
     if newBase <> '' then
       FProv.BaseURL := newBase;
     if model <> '' then
+    begin
       FProv.Model := model;
+      { 换模型就重算「能不能看图」—— 判定就发生在这一刻，不在别处。
+         VisionUsable 决定下一步 Tools.Defs 里还有没有 screenshot / read_image，
+         少调一次就会出现「模型已经换成 deepseek-chat，界面还在给截图按钮」。
+         口径统一走 VisionFlagFor：接口自报（拉过列表才有）→ 模型名 → 不确定。
+         读列表本身不碰这个标志，它只是把资料存进 FVisionHints。 }
+      wxvision.VisionModelFlag := VisionFlagFor(model);
+    end;
     FProv.Stream := stream2;
     if setKey then
       FProv.APIKey := key;
@@ -2061,6 +2156,12 @@ begin
       FSkills.SetEnabled(u.SkillsEnabled.Val);
       FCfg.SkillsEnabled := NewOptBool(u.SkillsEnabled.Val);
     end;
+    { 逐个技能的禁用名单：运行期与配置一起改，缺了这一步禁用状态就只活到本次进程 }
+    if u.SkillsDisabledSet and (FSkills <> nil) then
+    begin
+      FSkills.SetDisabled(u.SkillsDisabled);
+      FCfg.SkillsDisabled := u.SkillsDisabled;
+    end;
     if u.MemoryEnabled.Set_ and (FMem <> nil) then
     begin
       FMem.SetEnabled(u.MemoryEnabled.Val);
@@ -2102,6 +2203,16 @@ begin
       FCfg.CheckBash := NewOptBool(u.CheckBash.Val);
     if u.KeepInTray.Set_ then
       FCfg.KeepInTray := NewOptBool(u.KeepInTray.Val);
+    { 图片设置：落盘 + 立刻生效。VisionLimitBytes 一变，下一次压图就用新上限；
+       VisionUploadOn 一关，Defs 下一步就不再注册截图/读图工具。 }
+    if u.ImageEnabled.Set_ then
+      FCfg.ImageEnabled := NewOptBool(u.ImageEnabled.Val);
+    if u.ImageMaxKB > 0 then
+      FCfg.ImageMaxKB := SanitizeVisionKB(u.ImageMaxKB);
+    if TrimU(u.ImageVision) <> '' then
+      FCfg.ImageVision := VisionModeKey(VisionModeOf(u.ImageVision));
+    ApplyVisionConfig(OptBoolOf(FCfg.ImageEnabled, False), FCfg.ImageMaxKB,
+      VisionModeOf(FCfg.ImageVision));
 
     if u.MCPEnabled.Set_ and (FMCP <> nil) then
     begin

@@ -13,7 +13,7 @@ uses
   SysUtils, Classes, SyncObjs, fpjson, wxutil, wxtypes, wxjson, wxconfig,
   wxguard, wxcontext, wxprovider, wxtools, wxwintools, wxmemory, wxmemo, wxskills,
   wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxbrowser, wxhub, wxi18n,
-  wxschedule;
+  wxschedule, wxvision;
 
 type
   { 启动参数：只保留桌面版有意义的几项 }
@@ -406,6 +406,14 @@ begin
 
   // ---- 网络错误自动重试：只管对话任务里的请求失败，界面不摆这两项 ----
   SetNetRetry(FCfg.NetRetryDelaySec, FCfg.NetRetryTimes);
+
+  { ---- 图片上传：开关 / 上限 / 当前模型的视觉能力 ----
+    三件事必须在建注册表之前定下来：wxtools.Defs 一旦跑起来就会按
+    VisionUsable 决定注册不注册截图与读图工具，晚一步第一轮就少两个工具。
+    能力先按模型名猜，设置页拉到 /models 之后再按接口自报的覆盖。 }
+  ApplyVisionConfig(OptBoolOf(FCfg.ImageEnabled, False), FCfg.ImageMaxKB,
+    VisionModeOf(FCfg.ImageVision));
+  VisionModelFlag := ModelVisionFromName(FModel);
 
   // ---- 推理强度 / 开关：设置页可改，这里把上次的值透传给 Provider ----
   SetReasoningEffort(FCfg.ReasoningEffort);

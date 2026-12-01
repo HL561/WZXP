@@ -368,6 +368,12 @@ function InkOn(bg: TColor): TColor;
 
 implementation
 
+{ 符号墨迹居中用的缓存（见 GlyphCenterShift）：按「字体 + 字号 + 字符」只算一次。
+  声明必须紧跟 implementation —— objfpc 模式下实现段的 var 段不能夹在过程之间。 }
+var
+  InkKey: string = '';
+  InkShift: Integer = 0;
+
 { ---------------------------------------------------------------- 主题表 }
 
 { #RRGGBB → TColor（$00BBGGRR）。源码里直接写 CSS 那套十六进制，看着对得上设计稿 }
@@ -968,6 +974,62 @@ begin
   Invalidate;
 end;
 
+{ 单个符号（「+」）在按钮里怎么才算「居中」：
+  TextHeight 量的是整行（ascent+descent），而 '+' 的墨迹挂在数学轴上、并不在行框正中，
+  按行框居中肉眼看就是偏上，字号越大越明显。这里把符号真画一遍、量出墨迹包围盒，
+  算出「墨迹中心比行框中心高多少」，Paint 时补回来。结果走单元级缓存（InkKey），
+  每个字号只算一次。 }
+function GlyphCenterShift(F: TFont; const s: string): Integer;
+const
+  Box = 96;
+var
+  bmp: Graphics.TBitmap;   // 限定单元名：本单元作用域里 TBitmap 被别的标识符遮住了
+  x, y, x0, y0, x1, y1, h: Integer;
+  p: PRGBQuad;
+  k: string;
+begin
+  k := F.Name + '|' + IntToStr(F.Height) + '|' + s;
+  if k = InkKey then
+  begin
+    Result := InkShift;
+    Exit;
+  end;
+  Result := 0;
+  bmp := Graphics.TBitmap.Create;
+  try
+    bmp.PixelFormat := pf32bit;
+    bmp.SetSize(Box, Box);
+    bmp.Canvas.Brush.Style := bsSolid;
+    bmp.Canvas.Brush.Color := clWhite;
+    bmp.Canvas.FillRect(0, 0, Box, Box);
+    bmp.Canvas.Font := F;
+    bmp.Canvas.Font.Color := clBlack;
+    bmp.Canvas.Brush.Style := bsClear;
+    bmp.Canvas.TextOut(8, 8, s);
+    h := bmp.Canvas.TextHeight('国Ag');
+    x0 := Box; y0 := Box; x1 := -1; y1 := -1;
+    for y := 0 to Box - 1 do
+    begin
+      p := PRGBQuad(bmp.RawImage.GetLineStart(y));
+      for x := 0 to Box - 1 do
+        if (p[x].rgbRed < 200) or (p[x].rgbGreen < 200) or (p[x].rgbBlue < 200) then
+        begin
+          if x < x0 then x0 := x;
+          if x > x1 then x1 := x;
+          if y < y0 then y0 := y;
+          if y > y1 then y1 := y;
+        end;
+    end;
+    if x1 >= x0 then
+      { 行顶在 TextOut 的 y=8 处：行框中心 = 8 + h/2，墨迹中心 = (y0+y1)/2 }
+      Result := (8 + h div 2) - (y0 + y1) div 2;
+  finally
+    bmp.Free;
+  end;
+  InkKey := k;
+  InkShift := Result;
+end;
+
 procedure TWxButton.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
 begin
   inherited MouseDown(Button, Shift, X, Y);
@@ -1039,6 +1101,10 @@ begin
   Canvas.Brush.Style := bsClear;
   h := Canvas.TextHeight('国Ag');
   y := r.Top + (r.Bottom - r.Top - h) div 2;
+  { 纯符号按钮（「+」）：按墨迹中心对齐按钮中心，不按行框 ——
+    理由见 GlyphCenterShift 的注释（行框居中会让加号看着偏上）。 }
+  if FCaption = '+' then
+    y := y + GlyphCenterShift(Font, FCaption);
   if FLeftAlign then
     x := r.Left + 12
   else

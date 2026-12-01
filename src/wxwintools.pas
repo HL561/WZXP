@@ -65,6 +65,10 @@ function FindBrowser: string;
 { 在资源管理器里打开一个文件夹（技能页的「打开技能目录」用它）。
    走 ShellExecuteW('open')，等价于双击 —— 不经过 cmd，也不会多开黑窗口。 }
 function OpenFolderWin(const dir: string): Boolean;
+{ 用系统默认浏览器打开网址（ShellExecuteW 'open'）。失败返回 False。 }
+function OpenUrlWin(const url: string): Boolean;
+{ 隐藏窗口跑一个程序/脚本（更新脚本用：黑窗口一闪而过很难看）。 }
+function RunHidden(const exePath, params: string): Boolean;
 
 { 把 exe 里的一块 RCDATA 资源整块读进内存（「关于」窗口的打赏二维码用它）。
   资源类型必须按**整数 10** 查：fpcres 把 RCDATA 存成 ID 10，用字符串 'RCDATA'
@@ -935,6 +939,61 @@ begin
     Exit;
   w := dir;
   Result := PtrInt(ShellExecuteW(0, 'open', PWideChar(w), nil, nil, SW_SHOWNORMAL)) > 32;
+end;
+
+function OpenUrlWin(const url: string): Boolean;
+const
+  SW_SHOWNORMAL = 1;
+var
+  w: WideString;
+begin
+  Result := False;
+  if Trim(url) = '' then
+    Exit;
+  w := url;
+  Result := PtrInt(ShellExecuteW(0, 'open', PWideChar(w), nil, nil, SW_SHOWNORMAL)) > 32;
+end;
+
+function RunHidden(const exePath, params: string): Boolean;
+{ 直接 CreateProcess，不走 ShellExecute：
+  ShellExecute 依赖文件关联，实测启动批次脚本时偶发「返回成功但脚本没跑」，
+  更新脚本宁可多写几行，也要确定它真的起来了。
+  批次脚本（.bat）必须交给命令解释器，路径里有空格/中文时外面套两层引号。 }
+var
+  si: TStartupInfoW;
+  pi: TProcessInformation;
+  line: WideString;
+  ext, shell: string;
+begin
+  Result := False;
+  if Trim(exePath) = '' then
+    Exit;
+  FillChar(si, SizeOf(si), 0);
+  si.cb := SizeOf(si);
+  si.dwFlags := STARTF_USESHOWWINDOW;
+  si.wShowWindow := SW_HIDE;
+
+  ext := LowerCase(ExtractFileExt(exePath));
+  if ext = '.bat' then
+  begin
+    shell := SysUtils.GetEnvironmentVariable('COMSPEC');
+    if shell = '' then
+      shell := 'cmd.exe';
+    line := '"' + shell + '" /c ""' + exePath + '""';
+  end
+  else if Trim(params) <> '' then
+    line := '"' + exePath + '" ' + params
+  else
+    line := '"' + exePath + '"';
+  UniqueString(line);
+
+  Result := CreateProcessW(nil, PWideChar(line), nil, nil, False,
+    CREATE_NO_WINDOW or NORMAL_PRIORITY_CLASS, nil, nil, @si, @pi);
+  if Result then
+  begin
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  end;
 end;
 
 end.

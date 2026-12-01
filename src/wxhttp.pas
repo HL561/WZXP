@@ -61,6 +61,9 @@ function HttpRequest(const Method, URL, ExtraHeaders: string;
   const Body: RawByteString; Sink: TStreamSink): THttpOutcome;
 function HttpPostJSON(const URL, ExtraHeaders, Body: string): THttpOutcome;
 function HttpGetText(const URL: string): THttpOutcome;
+{ 同上，但可以指定连接/收包超时（毫秒）。检查更新这种「等不起」的请求用：
+  默认 30 秒连接超时对用户来说等于卡死。 }
+function HttpGetTextT(const URL: string; TimeoutMs: Integer): THttpOutcome;
 function UrlEncodeU(const s: string): string;
 function WinInetHint(code: DWORD): string;
 { 确保本机 TLS 桥在跑（必要时拉起 wxtlsbridge.exe）。失败返回 False。 }
@@ -538,7 +541,8 @@ begin
 end;
 
 function DoRequest(const Method, URL, ExtraHeaders: string;
-  const Body: RawByteString; Sink: TStreamSink; out bridged: Boolean): THttpOutcome;
+  const Body: RawByteString; Sink: TStreamSink; out bridged: Boolean;
+  TimeoutMs: Integer = 0): THttpOutcome;
 var
   u: TUrlParts;
   reqUrl, hdr, upUrl: string;
@@ -605,12 +609,26 @@ begin
     Exit;
   end;
   try
-    idx := 30000;
-    InternetSetOptionW(hOpen, INTERNET_OPTION_CONNECT_TIMEOUT, @idx, SizeOf(idx));
-    idx := 180000;
-    InternetSetOptionW(hOpen, INTERNET_OPTION_RECEIVE_TIMEOUT, @idx, SizeOf(idx));
-    idx := 60000;
-    InternetSetOptionW(hOpen, INTERNET_OPTION_SEND_TIMEOUT, @idx, SizeOf(idx));
+    { 默认沿用原来的宽松值（大文件 / 慢网也跑得完）；调用方给了 TimeoutMs
+      就整体收紧：连接按它、收包给两倍、发送给一倍。 }
+    if TimeoutMs <= 0 then
+    begin
+      idx := 30000;
+      InternetSetOptionW(hOpen, INTERNET_OPTION_CONNECT_TIMEOUT, @idx, SizeOf(idx));
+      idx := 180000;
+      InternetSetOptionW(hOpen, INTERNET_OPTION_RECEIVE_TIMEOUT, @idx, SizeOf(idx));
+      idx := 60000;
+      InternetSetOptionW(hOpen, INTERNET_OPTION_SEND_TIMEOUT, @idx, SizeOf(idx));
+    end
+    else
+    begin
+      idx := TimeoutMs;
+      InternetSetOptionW(hOpen, INTERNET_OPTION_CONNECT_TIMEOUT, @idx, SizeOf(idx));
+      idx := TimeoutMs * 2;
+      InternetSetOptionW(hOpen, INTERNET_OPTION_RECEIVE_TIMEOUT, @idx, SizeOf(idx));
+      idx := TimeoutMs;
+      InternetSetOptionW(hOpen, INTERNET_OPTION_SEND_TIMEOUT, @idx, SizeOf(idx));
+    end;
 
     hConn := InternetConnectW(hOpen, PWideChar(UToWide(u.Host)), u.Port, nil, nil,
       INTERNET_SERVICE_HTTP, 0, 0);
@@ -758,6 +776,20 @@ end;
 function HttpGetText(const URL: string): THttpOutcome;
 begin
   Result := HttpRequest('GET', URL, '', '', nil);
+end;
+
+function HttpGetTextT(const URL: string; TimeoutMs: Integer): THttpOutcome;
+var
+  bridged: Boolean;
+begin
+  Result := DoRequest('GET', URL, '', '', nil, bridged, TimeoutMs);
+  if bridged and (Pos('12029', Result.Error) > 0) then
+  begin
+    GBridgeOk := False;
+    GBridgeTried := False;
+    if TlsBridgeEnsure then
+      Result := DoRequest('GET', URL, '', '', nil, bridged, TimeoutMs);
+  end;
 end;
 
 initialization

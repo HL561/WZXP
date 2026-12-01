@@ -37,6 +37,7 @@ type
     FMCP: TMCPManager;
     FMemo: TMemoStore;
     FEnv: TSystemEnv;
+    FPendImages: TStrArr;
     function HasVBS: Boolean;
     function HasPS: Boolean;
     function HasPy: Boolean;
@@ -60,6 +61,13 @@ type
     function MemoAddTool(const argsJSON: string; out err: string): string;
     function MemoListTool(const argsJSON: string; out err: string): string;
     function MemoDeleteTool(const argsJSON: string; out err: string): string;
+    function ScreenshotTool(const argsJSON: string; out err: string): string;
+    function ReadImageTool(const argsJSON: string; out err: string): string;
+    { 上面两个工具把「要给模型看的图」攒在这里，由 agent 取走后挂到消息上。
+      工具返回值只能是字符串，装不下图片；走 tool 消息塞 data URI 又会
+      破坏 OpenAI 协议（tool 角色的 content 必须是纯文本）。所以另开一条道：
+      agent 在工具结果之后补一条带图的 user 消息，模型下一步就看到了。 }
+    procedure PendImage(const path: string);
   public
     constructor Create;
     destructor Destroy; override;
@@ -74,6 +82,8 @@ type
     function IsReadOnly: Boolean;
     function GetWorkDir: string;
     procedure SetWorkDirSafe(const d: string);
+    { 取走待发图片（取完即清空）。没有就返回空数组。 }
+    function TakePendingImages: TStrArr;
     function Clone(const aWorkDir: string): TRegistry;
 
     function Defs: TJSONArray;
@@ -86,7 +96,7 @@ type
 implementation
 
 uses
-  wxbrowser;
+  wxbrowser, wxvision;
 
 constructor TRegistry.Create;
 begin
@@ -273,7 +283,8 @@ begin
       '"file":{"type":"string","description":"可选。要执行的 .js 路径，相对路径按工作目录解析"},' +
       '"args":{"type":"string","description":"可选。传给脚本的命令行参数（空格分隔）"}},"required":[]}'));
   Result.Add(MakeTool('read_file',
-    '读取文本文件内容，支持按行偏移与行数限制。中文 GBK 文件会自动转成 UTF-8。',
+    Tr('读取文本文件内容，支持按行偏移与行数限制。中文 GBK 文件会自动转成 UTF-8。只能读文本：图片请用 read_image，二进制文件会被拒绝。',
+      'Read a text file, with line offset and limit. GBK Chinese files are converted to UTF-8 automatically. Text only: use read_image for pictures, binary files are refused.'),
     '{"type":"object","properties":{"path":{"type":"string","description":"文件路径"},"offset":{"type":"integer","description":"从第几行开始（0 基，默认 0）"},"limit":{"type":"integer","description":"最多返回多少行（默认 2000）"}},"required":["path"]}'));
   Result.Add(MakeTool('write_file',
     '写入文本文件（覆盖）。内容以 UTF-8 保存。',
@@ -291,6 +302,46 @@ begin
     '看磁盘占用。不给 path 时列出所有盘符的容量/可用/已用百分比；给 path 时递归统计该目录，按子项大小从大到小列出。',
     '{"type":"object","properties":{"path":{"type":"string","description":"可选。目录或文件路径；留空则列所有盘符"}}}'));
 
+  { 视觉工具只在「开关打开 + 当前模型不是明确不支持看图」时才注册。
+    模型换回来之后 Defs 每步重新生成，工具自己就回来了，不用重启。 }
+  if VisionUsable then
+  begin
+    Result.Add(MakeTool('screenshot',
+      Tr('截屏并直接把图片交给你看（不是只存个文件）。' +
+         'mode=screen 截整个屏幕（多显示器为整块虚拟屏）；' +
+         'mode=window 按标题片段截某个窗口（被别的窗口挡住也能截到）；' +
+         'mode=region 截屏幕上的一块矩形，用 region 传 "x,y,w,h"。' +
+         '整屏和 region 用的都是屏幕的真实像素坐标，和整屏截图一一对应' +
+         '（高分屏缩放下也是真实像素，不是缩放后的逻辑坐标）。' +
+         '截完图会自动附到下一轮对话里，不需要再调用一次读图工具；' +
+         '图片会按上限自动压缩，大屏截图也不会撑爆上下文。',
+         'Take a screenshot and hand the image to you (not just save a file). ' +
+         'mode=screen captures the whole desktop (all monitors as one virtual screen); ' +
+         'mode=window captures a window by title fragment, even if it is covered; ' +
+         'mode=region captures a rectangle given as "x,y,w,h". ' +
+         'Screen and region coordinates are real screen pixels matching the full screenshot ' +
+         '(not DPI-scaled logical units). ' +
+         'The image is attached to your next turn automatically - do not call an image-reading tool afterwards. ' +
+         'Images are compressed to fit the size limit.'),
+      '{"type":"object","properties":{' +
+      '"mode":{"type":"string","description":"screen（默认）/ window / region"},' +
+      '"window":{"type":"string","description":"mode=window 时用：窗口标题片段，不区分大小写"},' +
+      '"region":{"type":"string","description":"mode=region 时用：\"x,y,w,h\"，屏幕真实像素坐标（与整屏截图同尺寸）"},' +
+      '"path":{"type":"string","description":"可选。另存一份到这个路径；留空只存到会话图片目录"}},"required":[]}'));
+    Result.Add(MakeTool('read_image',
+      Tr('读取本机图片文件并交给你看（png / jpg / jpeg / gif / bmp）。' +
+         '超过单张上限会先在你这边缩尺寸、降质量再发，原图不动。' +
+         '用户贴了一条图片路径、或让他看看某个截图/照片时用它；' +
+         'read_file 只能读文本，遇到图片会直接拒绝。',
+         'Load a local image file and hand it to you (png / jpg / jpeg / gif / bmp). ' +
+         'Anything over the per-image limit is downscaled and re-encoded before sending; the original file is untouched. ' +
+         'Use it when the user pastes an image path or asks you to look at a screenshot or photo. ' +
+         'read_file only reads text and refuses images.'),
+      '{"type":"object","properties":{' +
+      '"path":{"type":"string","description":"图片文件路径（可相对工作目录）"},' +
+      '"note":{"type":"string","description":"可选。想让模型重点看什么，会附在图片前面"}},"required":["path"]}'));
+  end;
+
   if BrowserAvailable then
   begin
     Result.Add(MakeTool('browser_open',
@@ -306,7 +357,7 @@ begin
       '取页面可见文本；给 selector 则只取该元素。用于读正文、列表、表格内容。',
       '{"type":"object","properties":{"selector":{"type":"string","description":"可选。CSS 选择器，留空取整页"},"limit":{"type":"integer","description":"最多返回多少字符，默认 4000"}}}'));
     Result.Add(MakeTool('browser_shot',
-      '截取当前页面保存为 PNG，返回文件路径。',
+      '截取当前页面保存为 JPEG，返回文件路径。',
       '{"type":"object","properties":{"path":{"type":"string","description":"保存路径，留空则存到临时目录"},"fullPage":{"type":"boolean","description":"是否整页（含滚动区域），默认只截可视区"}}}'));
   end;
 
@@ -389,13 +440,18 @@ begin
   Add1('proc_list', Tr('枚举进程（Win32 API，按内存降序）', 'List processes (Win32 API, by memory)'), True);
   Add1('reg_read', Tr('读取注册表键的子键与值', 'Read registry subkeys and values'), True);
   Add1('disk_usage', Tr('磁盘容量与目录占用统计', 'Disk capacity and folder usage'), True);
+  if VisionUsable then
+  begin
+    Add1('screenshot', Tr('截屏（整屏 / 窗口 / 区域）直接给模型看', 'Screenshot (screen / window / region) for the model to see'), True);
+    Add1('read_image', Tr('读取本地图片给模型看', 'Load a local image for the model to see'), True);
+  end;
   if BrowserAvailable then
   begin
     Add1('browser_open', Tr('启动浏览器并打开网址', 'Open a URL in the browser'), False);
     Add1('browser_eval', Tr('在页面里执行 JavaScript', 'Run JavaScript in the page'), False);
     Add1('browser_click', Tr('按选择器点击元素', 'Click an element by selector'), False);
     Add1('browser_text', Tr('取页面或元素文本', 'Get page or element text'), True);
-    Add1('browser_shot', Tr('页面截图存为 PNG', 'Save a page screenshot as PNG'), False);
+    Add1('browser_shot', Tr('页面截图存为 JPEG', 'Save a page screenshot as JPEG'), False);
   end;
   if (FSkills <> nil) and FSkills.Enabled then
     Add1('use_skill', Tr('按名称加载技能全文', 'Load a skill''s full text by name'), True);
@@ -450,7 +506,7 @@ begin
     (name = 'memory_add') or (name = 'memory_list') or
     (name = 'memo_add') or (name = 'memo_list') or
     (name = 'proc_list') or (name = 'reg_read') or (name = 'disk_usage') or
-    (name = 'browser_text');
+    (name = 'browser_text') or (name = 'screenshot') or (name = 'read_image');
 end;
 
 // -------------------------------------------------------------------- 执行
@@ -540,6 +596,10 @@ begin
     Result := MemoListTool(argsJSON, err)
   else if name = 'memo_delete' then
     Result := MemoDeleteTool(argsJSON, err)
+  else if name = 'screenshot' then
+    Result := ScreenshotTool(argsJSON, err)
+  else if name = 'read_image' then
+    Result := ReadImageTool(argsJSON, err)
   else
     err := '未知工具: ' + name;
 end;
@@ -885,8 +945,18 @@ begin
   kind := SniffBytes(raw);
   if kind.Binary then
   begin
-    err := Format('%s 是二进制文件（%s，%s），read_file 只能读文本。要查看图片请让用户直接打开；要查大小用 disk_usage',
-      [path, kind.Kind, HumanBytes(Length(raw))]);
+    { 图片单独说一句：模型看到「二进制文件」往往就放弃了，
+      而这里其实有 read_image 可以直接看 —— 前提是这个会话真能看图。 }
+    if IsImageFile(path) and VisionUsable then
+      err := Format('%s 是图片（%s，%s）。要看内容请改用 read_image 工具，它会把图直接交给你看。',
+        [path, kind.Kind, HumanBytes(Length(raw))])
+    else if IsImageFile(path) then
+      err := Format('%s 是图片（%s，%s）。当前模型不支持视觉理解，读进来也看不懂；' +
+        '可以在设置里换成支持看图的模型后重试，或用 disk_usage 查看它的大小。',
+        [path, kind.Kind, HumanBytes(Length(raw))])
+    else
+      err := Format('%s 是二进制文件（%s，%s），read_file 只能读文本。要查大小用 disk_usage',
+        [path, kind.Kind, HumanBytes(Length(raw))]);
     Exit;
   end;
   if kind.Kind = 'UTF-16 LE 文本' then
@@ -1260,6 +1330,129 @@ begin
     o.Free;
   end;
   Result := st.Delete(idx, err);
+end;
+
+// ------------------------------------------------------------------ 视觉工具
+
+procedure TRegistry.PendImage(const path: string);
+var
+  n: Integer;
+begin
+  if TrimU(path) = '' then
+    Exit;
+  FLock.Enter;
+  try
+    n := Length(FPendImages);
+    SetLength(FPendImages, n + 1);
+    FPendImages[n] := path;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TRegistry.TakePendingImages: TStrArr;
+begin
+  FLock.Enter;
+  try
+    Result := FPendImages;
+    FPendImages := nil;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TRegistry.ScreenshotTool(const argsJSON: string; out err: string): string;
+var
+  o: TJSONObject;
+  mode, win, region, saveAs, path, shotErr: string;
+begin
+  Result := '';
+  err := '';
+  if not VisionUsable then
+  begin
+    err := Tr('当前模型不支持视觉理解，截图发过去也看不懂。可换一个支持看图的模型，或先在设置里打开图片上传。',
+      'The current model does not understand images. Switch to a vision-capable model, or enable image upload in Settings.');
+    Exit;
+  end;
+  o := ArgsObj(argsJSON);
+  try
+    mode := JStr(o, 'mode');
+    win := JStr(o, 'window');
+    region := JStr(o, 'region');
+    saveAs := JStr(o, 'path');
+  finally
+    o.Free;
+  end;
+  { saveAs 为空时由 CaptureScreen 存到 <工作目录>/.wzxp/images，
+    模型拿到的是一条真实路径，用户回头也能在目录里翻到。
+    刻意不藏 WZXP 主窗口：这条路由模型触发，用户此刻多半正看着界面等结果，
+    窗口一闪一闪反而碍事；界面上那个「截图」按钮才会先把自己藏起来。 }
+  if not CaptureScreen(mode, win, region, saveAs, GetWorkDir, path, shotErr) then
+  begin
+    err := shotErr;
+    Exit;
+  end;
+  PendImage(path);
+  Result := Format(Tr('截图已就绪：%s（%s）。图片已附在本轮对话里，你下一步就能看到，不需要再调用读图工具。',
+    'Screenshot ready: %s (%s). It is attached to this turn; you will see it in your next step, no need to call an image tool.'),
+    [path, HumanKB(FileSizeU(path))]);
+end;
+
+function TRegistry.ReadImageTool(const argsJSON: string; out err: string): string;
+var
+  o: TJSONObject;
+  path, note, uri, mime, vErr: string;
+  w, h, nb, rawSize: Integer;
+begin
+  Result := '';
+  err := '';
+  if not VisionUsable then
+  begin
+    err := Tr('当前模型不支持视觉理解，图片发过去也看不懂。可换一个支持看图的模型，或先在设置里打开图片上传。',
+      'The current model does not understand images. Switch to a vision-capable model, or enable image upload in Settings.');
+    Exit;
+  end;
+  o := ArgsObj(argsJSON);
+  try
+    path := JStr(o, 'path');
+    note := JStr(o, 'note');
+  finally
+    o.Free;
+  end;
+  if TrimU(path) = '' then
+  begin
+    err := Tr('path 不能为空', 'path is required');
+    Exit;
+  end;
+  if not FileExistsU(path) then
+  begin
+    err := Tr('图片不存在：', 'Image not found: ') + path;
+    Exit;
+  end;
+  if not IsImageFile(path) then
+  begin
+    err := Tr('不是支持的图片格式（png / jpg / jpeg / gif / bmp）：',
+      'Unsupported image format (png / jpg / jpeg / gif / bmp): ') + path;
+    Exit;
+  end;
+  rawSize := FileSizeU(path);
+  { 在这里先压一次不是为了取 data URI 用，而是为了：
+     1) 立刻知道压不压得下来 —— 压不动现在就报错，别等发请求时才 400；
+     2) 顺手把结果放进 wxvision 的缓存，真正发请求那一步直接命中，
+        工具循环里每一步重发 messages 时不会重复解码重压。 }
+  if not VisionDataURIOfFile(path, VisionLimitBytes, uri, mime, w, h, nb, vErr) then
+  begin
+    err := vErr;
+    Exit;
+  end;
+  PendImage(path);
+  Result := Format(Tr('已把图片交给模型：%s（%d×%d，%s，%s；原图 %s）',
+    'Image handed to the model: %s (%dx%d, %s, %s; original %s)'),
+    [path, w, h, mime, HumanKB(nb), HumanKB(rawSize)]);
+  if vErr <> '' then
+    Result := Result + #10 + vErr;
+  if TrimU(note) <> '' then
+    Result := Result + #10 + Tr('模型会重点看：', 'Focus: ') + note;
 end;
 
 end.

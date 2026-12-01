@@ -8,7 +8,7 @@ unit wxtypes;
 interface
 
 uses
-  SysUtils, Classes, fpjson, jsonparser;
+  SysUtils, Classes, fpjson, jsonparser, wxutil, wxi18n;
 
 type
   TToolCall = record
@@ -25,6 +25,12 @@ type
     ToolCalls: TToolCallArr;
     ToolCallID: string;   // 仅 tool
     Name: string;         // 仅 tool
+    { 这条消息附带的本地图片路径（用户的截图 / 上传图）。
+      这里只存路径不存 data URI：messages.jsonl 是要落盘的，几张 300KB 的图
+      base64 之后一人一份，会话文件立刻涨到几十 MB，回放也慢。
+      真正发给接口的 base64 由 wxvision 按当前上限现场压缩并缓存，
+      换模型 / 改上限之后重新压一次就是对的，旧会话也不会留着过期的尺寸。 }
+    Images: TStrArr;
   end;
 
   TMessageArr = array of TMessage;
@@ -65,6 +71,11 @@ function NewToolCall(const AID, AName, AArgs: string): TToolCall;
 function NewMessage(const ARole, AContent: string): TMessage;
 procedure AddMessage(var A: TMessageArr; const M: TMessage);
 function IsEmptyMsg(const M: TMessage): Boolean;
+{ 给消息挂一张图。同一条消息重复挂同一个路径只算一张 —— 模型会按「客户端
+  第几张图」来解释「看图」「第一张」，重复送同一张只会白烧 token。 }
+procedure AttachImage(var M: TMessage; const path: string);
+{ 「这条消息带了几张图」的文字后缀，给界面和 History 回放用 }
+function MessageImageNote(const M: TMessage): string;
 
 { 缓存字段默认是「没给」，不是 0。所有新建 TUsage 的地方都从这里起步。 }
 function EmptyUsage: TUsage;
@@ -108,6 +119,31 @@ begin
   Result.ToolCalls := nil;
   Result.ToolCallID := '';
   Result.Name := '';
+  Result.Images := nil;
+end;
+
+procedure AttachImage(var M: TMessage; const path: string);
+var
+  i, n: Integer;
+begin
+  if Trim(path) = '' then
+    Exit;
+  for i := 0 to High(M.Images) do
+    if SameText(M.Images[i], path) then
+      Exit;
+  n := Length(M.Images);
+  SetLength(M.Images, n + 1);
+  M.Images[n] := path;
+end;
+
+function MessageImageNote(const M: TMessage): string;
+var
+  n: Integer;
+begin
+  n := Length(M.Images);
+  if n <= 0 then
+    Exit('');
+  Result := Format(Tr('［附带 %d 张图片］', '[%d image(s) attached]'), [n]);
 end;
 
 procedure AddMessage(var A: TMessageArr; const M: TMessage);
@@ -121,7 +157,8 @@ end;
 
 function IsEmptyMsg(const M: TMessage): Boolean;
 begin
-  Result := (M.Role = '') and (M.Content = '') and (Length(M.ToolCalls) = 0);
+  Result := (M.Role = '') and (M.Content = '') and
+    (Length(M.ToolCalls) = 0) and (Length(M.Images) = 0);
 end;
 
 function EmptyUsage: TUsage;
@@ -248,6 +285,15 @@ begin
       arr.Add(ToolCallToJSON(M.ToolCalls[i]));
     Result.Add('tool_calls', arr);
   end;
+  { 只在真有图时才写这个键：老会话文件里没有 images 字段，读进来是空数组，
+     写回去也不该凭空长出一个 "images": [] 来把文件改花。 }
+  if Length(M.Images) > 0 then
+  begin
+    arr := TJSONArray.Create;
+    for i := 0 to High(M.Images) do
+      arr.Add(M.Images[i]);
+    Result.Add('images', arr);
+  end;
   if M.ToolCallID <> '' then
     Result.Add('tool_call_id', M.ToolCallID);
   if M.Name <> '' then
@@ -267,6 +313,14 @@ begin
   Result.Content := O.Get('content', '');
   Result.ToolCallID := O.Get('tool_call_id', '');
   Result.Name := O.Get('name', '');
+  ct := O.Find('images');
+  if (ct <> nil) and (ct.JSONType = jtArray) then
+  begin
+    arr := TJSONArray(ct);
+    for i := 0 to arr.Count - 1 do
+      if arr.Items[i].JSONType = jtString then
+        AttachImage(Result, arr.Items[i].AsString);
+  end;
   ct := O.Find('tool_calls');
   if (ct <> nil) and (ct.JSONType = jtArray) then
   begin

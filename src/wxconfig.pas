@@ -104,6 +104,21 @@ type
     CheckPython: TOptBool;   // 启动时检查 Python（默认开）
     CheckNode: TOptBool;     // 启动时检查 Node.js（默认开）
     CheckBash: TOptBool;     // 启动时检查 bash（默认开；Windows 上一般来自 Git for Windows）
+    { 图片上传总开关（配置 image.enabled，默认关）。
+      关掉之后「截图」「读取图片」两个工具干脆不注册，模型也收不到图 ——
+      有些网关按图片张数计费，或者公司代理压根不让过 base64 大包，
+      用户需要能一键把这个能力拿掉，而不是每次寄希望于模型自己别用。 }
+    ImageEnabled: TOptBool;
+    { 单张图片上限（KB，配置 image.max_kb，默认 300）。
+      超了就在本地压到上限以内再发（缩尺寸 + 降 JPEG 质量），
+      不是直接拒绝 —— 用户随手截一张 4K 屏就是几 MB，
+      直接拒绝等于这个功能不可用。0 或越界由 wxvision.SanitizeVisionKB 兜。 }
+    ImageMaxKB: Integer;
+    { 视觉能力手动指派（配置 image.vision）：''/'auto' = 自动判断，
+      'yes' = 强制当作支持，'no' = 强制当作不支持。
+      自动判断总有判错的时候（新模型、私有部署改了名字、网关自建），
+      这条是给用户的出口：不用等程序升级，改一个字就能用。 }
+    ImageVision: string;
   end;
 
 function NewOptBool(b: Boolean): TOptBool;
@@ -209,6 +224,13 @@ begin
   Result.CheckNode.Val := False;
   Result.CheckBash.Set_ := False;
   Result.CheckBash.Val := False;
+  Result.ImageEnabled.Set_ := False;
+  { 默认关：看图会改变每一次请求的体积，还牵着「模型到底支不支持」这种
+    判不准的事。让用户明确打开一次，比默认开着再让他去关要体面。 }
+  Result.ImageEnabled.Val := False;
+  { 0 = 「没配」，取默认 300KB。真写进文件的 0 也会被当成默认值 }
+  Result.ImageMaxKB := 0;
+  Result.ImageVision := '';
 end;
 
 function NewDefaultConfig: TConfigFile;
@@ -310,7 +332,7 @@ begin
   else if engine = 'mimo' then
     Result := 'https://api.xiaomimimo.com/v1'
   else if engine = 'qwen' then
-    Result := 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    Result := 'https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1'
   else if engine = 'google' then
     Result := 'https://generativelanguage.googleapis.com/v1beta/openai'
   else if engine = 'vertex_ai' then
@@ -584,6 +606,17 @@ begin
         cfg.CheckBash := NewOptBool(JBool(sub, 'check_bash', True));
     end;
 
+    sub := JObj(o, 'image');
+    if sub <> nil then
+    begin
+      if HasKey(sub, 'enabled') then
+        cfg.ImageEnabled := NewOptBool(JBool(sub, 'enabled', False));
+      if HasKey(sub, 'max_kb') then
+        cfg.ImageMaxKB := JInt(sub, 'max_kb', 0);
+      if HasKey(sub, 'vision') then
+        cfg.ImageVision := JStr(sub, 'vision');
+    end;
+
     sub := JObj(o, 'mcp');
     if sub <> nil then
     begin
@@ -818,13 +851,16 @@ begin
     sub := SubObj(root, 'skills');
     if cfg.SkillsEnabled.Set_ then
       SetBool(sub, 'enabled', cfg.SkillsEnabled.Val);
+    { 禁用名单是「当前生效的全集」，不是增量：先删旧键再按当前值写。
+      只写非空的话，把技能重新启用后旧名单会永远留在文件里，
+      下次启动又按旧名单把它禁回去（就是「禁用改不回来」的那个毛病）。 }
+    if sub.Find('disabled') <> nil then
+      sub.Delete('disabled');
     if Length(cfg.SkillsDisabled) > 0 then
     begin
       a := TJSONArray.Create;
       for i := 0 to High(cfg.SkillsDisabled) do
         a.Add(cfg.SkillsDisabled[i]);
-      if sub.Find('disabled') <> nil then
-        sub.Delete('disabled');
       sub.Add('disabled', a);
     end;
 
@@ -849,6 +885,17 @@ begin
       SetBool(sub, 'check_node', cfg.CheckNode.Val);
     if cfg.CheckBash.Set_ then
       SetBool(sub, 'check_bash', cfg.CheckBash.Val);
+
+    sub := SubObj(root, 'image');
+    if cfg.ImageEnabled.Set_ then
+      SetBool(sub, 'enabled', cfg.ImageEnabled.Val);
+    { 只在用户真改过上限时写 max_kb：留着 0 让下次启动按默认值走，
+      免得以后默认值从 300 改成别的，老配置文件还固执地钉着 300 }
+    if cfg.ImageMaxKB > 0 then
+      SetInt(sub, 'max_kb', cfg.ImageMaxKB);
+    { 只有用户手动指派过才写：'auto' 相当于没配，不写反而更干净 }
+    if TrimU(cfg.ImageVision) <> '' then
+      SetStr(sub, 'vision', LowerU(TrimU(cfg.ImageVision)));
 
     sub := SubObj(root, 'mcp');
     if cfg.MCPEnabled.Set_ then

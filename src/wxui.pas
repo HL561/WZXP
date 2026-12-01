@@ -7,7 +7,7 @@ unit wxui;
      aside.side  → FSide（品牌 / 六个 nav / 会话列表 / 底部状态）
      header.top  → FTop（模型 chip、只读 chip、目录 chip、工作目的、状态）
      .transcript → FChatView（自绘气泡与工具卡）
-     .toolbar    → FToolRow（只读 / 展开后台操作 / 清空 / 添加文件）
+     .toolbar    → FToolRow（只读 / 展开后台操作 / 清空 / ＋）
      .composer   → FInputBox + 发送按钮
    原生控件（TMemo/TListBox）只在真的需要「编辑 / 滚动」的地方用。 }
 
@@ -22,7 +22,7 @@ uses
   wxutil, wxtypes, wxconfig, wxguard, wxcontext, wxprovider, wxtools, wxmemory,
   wxmemo, wxskills, wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxbrowser,
   wxhub, wxmain, wxtheme, wxdraw, wxchatview, wxdialogs, wxi18n,
-  wxschedule, wxwintools, wxsingle;
+  wxschedule, wxwintools, wxsingle, wxvision, wxsnip;
 
 const
   { 输入法开着时按键会以 VK_PROCESSKEY(229) 上报，回车也拿不到真实键值。
@@ -182,7 +182,11 @@ type
     FChat: TChatView;
     // 底部
     FBottom, FComposer, FToolRow, FComposerBtns: TPanel;
-    FTbRO, FTbDetail, FTbClear, FTbFile: TWxButton;
+    FTbRO, FTbDetail, FTbClear, FTbPlus: TWxButton;
+    { 「+」：添加文件 / 截图 / 添加图片 三项收进一个弹出菜单。
+      菜单对象常驻、菜单项每次弹出前重建（菜单命令要等 TrackPopupMenu 返回才分发，
+      回调里动菜单项会让点击落空）；「截图」「添加图片」只在模型能看图时才列出。 }
+    FPlusMenu: TPopupMenu;
     FTurnInfo, FTimingInfo: TWxText;
     { 本回合计时：整轮起点、当前思考段起点（工具返回后重新起算）、
       汇总用时（状态条），以及每一步是否已记过 }
@@ -240,6 +244,10 @@ type
     FLock: SyncObjs.TCriticalSection;
     FPending: Integer;
     FDetail: Boolean;
+    { 上次刷新时的「模型名 + 能不能看图」：任意一个变了就重算截图/加图按钮的
+      显隐。带上可用性本身，否则「同一个模型下把图片上传打开」不会触发刷新。
+      只在变化时算，不是每次刷新都算 —— RefreshState 每来一个事件就跑一遍。 }
+    FLastVisionKey: string;
     FSessionIDs: TStrArr;
     { 会话右键菜单：菜单对象长期留着，每次弹出前重建菜单项。
       LCL 的菜单命令是 TrackPopupMenu 返回后才分发的，回调里再动菜单会崩，
@@ -324,8 +332,20 @@ type
     procedure ApplySidebar(b: Boolean);
     procedure DoToggleSide(Sender: TObject);
     procedure DoClearChat(Sender: TObject);
+    { 「+」菜单：添加文件 / 截图 / 添加图片 —— 三个入口都在这里选 }
+    procedure DoPlusMenu(Sender: TObject);
     { 选一个/多个本地文件，把绝对路径插到输入框（模型用 read_file 读） }
     procedure DoAddFiles(Sender: TObject);
+    { 选图片：同样把路径插到输入框，发送时再由 CollectImages 摘出来当附件 }
+    procedure DoAddImages(Sender: TObject);
+    { 框选截图 → 存到会话图片目录 → 路径插到输入框，随下一条消息发出去 }
+    procedure DoShot(Sender: TObject);
+    { 从输入框的文本里挑出「整行就是一个存在的图片文件」的行。
+      用户手打、加图按钮、截图按钮三条路最后都汇到这里，
+      不用另存一份「待发图片」状态 —— 那样一旦清空输入框就会对不上。 }
+    procedure CollectImages(const txt: string; out imgs: TStrArr);
+    { 模型能不能看图：决定两个按钮的显隐与提示语 }
+    procedure RefreshVisionUI;
     procedure DoPurposePicked(Sender: TObject);
     procedure DoOpenSettings(Sender: TObject);
     { 关于窗口（侧栏底部那行小字） }
@@ -380,10 +400,13 @@ type
     FForm: TMainForm;
     FAgent: TAgent;
     FText: string;
+    { 本轮随消息附上的图片路径（来自输入框里的图片行）}
+    FImgs: TStrArr;
   protected
     procedure Execute; override;
   public
-    constructor CreateRun(f: TMainForm; a: TAgent; const t: string);
+    constructor CreateRun(f: TMainForm; a: TAgent; const t: string;
+      const imgs: TStrArr);
   end;
 
   { 命令类定时任务：跑一条本机命令。
@@ -509,11 +532,13 @@ end;
    后台线程
    ========================================================= }
 
-constructor TRunThread.CreateRun(f: TMainForm; a: TAgent; const t: string);
+constructor TRunThread.CreateRun(f: TMainForm; a: TAgent; const t: string;
+  const imgs: TStrArr);
 begin
   FForm := f;
   FAgent := a;
   FText := t;
+  FImgs := imgs;
   FreeOnTerminate := False;
   inherited Create(False);
 end;
@@ -521,7 +546,7 @@ end;
 procedure TRunThread.Execute;
 begin
   try
-    FAgent.Run(FText, @FForm.OnAgentEvent);
+    FAgent.Run(FText, @FForm.OnAgentEvent, FImgs);
   except
     on E: Exception do
       FForm.OnAgentEvent(EventErr(Tr('后台线程异常：', 'Background thread error: ') + E.Message));
@@ -1518,14 +1543,21 @@ begin
   FTbRO := NewButton(FToolRow, Tr('只读模式', 'Read-only'), 16, 4, 92, 26, @DoToggleRO);
   FTbDetail := NewButton(FToolRow, Tr('展开后台操作', 'Show tool calls'), 114, 4, 122, 26, @DoToggleDetail);
   FTbClear := NewButton(FToolRow, Tr('清空对话', 'Clear chat'), 242, 4, 92, 26, @DoClearChat);
-  { 选文件 → 把绝对路径插到输入框（一条一行），模型用 read_file 读。
-    不把内容直接塞进上下文：大文件会一次吃掉半窗口，先给路径让它按需读。 }
-  FTbFile := NewButton(FToolRow, Tr('添加文件', 'Add files'), 342, 4, 92, 26, @DoAddFiles);
-  FTbFile.ShowHint := True;
-  FTbFile.Hint := Tr('选择一个或多个文件，把路径插入输入框；模型会用 read_file 读取',
-    'Pick one or more files and insert their paths; the model reads them with read_file');
+  { 「+」：添加入口收成一个按钮，点开再选。三项做的都是「往输入框里放一个路径」，
+    排成三个按钮占掉工具栏一半宽度，纯属浪费地方。
+    选文件 → 把绝对路径插到输入框（一条一行），模型用 read_file 读：
+    不把内容直接塞进上下文，大文件会一次吃掉半窗口，先给路径让它按需读。 }
+  FTbPlus := NewButton(FToolRow, '+', 342, 4, 36, 26, @DoPlusMenu);
+  FTbPlus.ShowHint := True;
+  { 加号比按钮文字大一档：9pt 下这一竖一横只有几个像素，看着像个不起眼的小点。
+    按层级字号走 ScaledPt，用户改界面字号时会跟着等比缩放，不会突然变小。 }
+  FTbPlus.Font.Size := ScaledPt(13);
 
-  FTurnInfo := NewText(FToolRow, '', 446, 9, 470, 16, clMuted);
+  { 菜单对象常驻、项不预建：能不能看图跟着模型走，建早了还得来回删，
+    交给 DoPlusMenu 在每次弹出前按当时的判断重建。 }
+  FPlusMenu := TPopupMenu.Create(Self);
+
+  FTurnInfo := NewText(FToolRow, '', 390, 9, 470, 16, clMuted);
   FTurnInfo.Anchors := [akLeft, akTop, akRight];
   FTurnInfo.Alignment := taRightJustify;
 
@@ -1845,6 +1877,7 @@ procedure TMainForm.RefreshState;
 var
   st: TStateSnapshot;
   ag: TAgent;
+  vKey: string;
   title, priv: string;
   turns: Integer;
   us: TUsage;
@@ -1869,6 +1902,16 @@ begin
 
   FTbRO.Checked := st.ReadOnly;
   FTbRO.Caption := IfThenStr(st.ReadOnly, Tr('只读中', 'Read-only on'), Tr('只读模式', 'Read-only'));
+
+  { 模型换了、或者图片开关变了 → 视觉可用性可能变，「+」菜单里能列几项要跟着走。
+    键里带上 VisionUsable 本身，否则「同一个模型下打开图片上传」不会触发刷新。
+    只在变化时算一次 —— RefreshState 每来一个事件就跑一遍。 }
+  vKey := st.Model + '|' + IntToStr(Ord(VisionUsable));
+  if (FTbPlus <> nil) and (vKey <> FLastVisionKey) then
+  begin
+    FLastVisionKey := vKey;
+    RefreshVisionUI;
+  end;
 
   ag := FApp.Hub.ActiveAgent;
   if ag <> nil then
@@ -2223,6 +2266,7 @@ end;
 procedure TMainForm.StartRun(const txt: string);
 var
   a: TAgent;
+  imgs: TStrArr;
 begin
   if TrimU(txt) = '' then
     Exit;
@@ -2246,7 +2290,19 @@ begin
     OpenPage(dpSettings);
     Exit;
   end;
-  FChat.AddUser(txt);
+  { 先把图片行摘出来：气泡上要标「附带 N 张图」，顺序反了就没得标 }
+  CollectImages(txt, imgs);
+  if (Length(imgs) > 0) and (not VisionUsable) then
+  begin
+    SetLength(imgs, 0);
+    FStatusLabel.Caption := Tr('当前模型不支持看图，图片没有发出去（路径留在正文里）',
+      'The model cannot see images; they were not sent (paths stay in the text)');
+  end;
+  if Length(imgs) > 0 then
+    FChat.AddUser(txt + #10 + Format(Tr('［附带 %d 张图片］', '[%d image(s) attached]'),
+      [Length(imgs)]))
+  else
+    FChat.AddUser(txt);
   FStreamText := '';
   FStreamReason := '';
   if FFlushTimer <> nil then
@@ -2255,7 +2311,7 @@ begin
   FReasonIdx := -1;
   ResetTurnTiming;
   SetBusy(True);
-  FRunThread := TRunThread.CreateRun(Self, a, txt);
+  FRunThread := TRunThread.CreateRun(Self, a, txt, imgs);
 end;
 
 procedure TMainForm.StartPendingInterjects;
@@ -2737,8 +2793,8 @@ begin
   FTbDetail.Caption := IfThenStr(FDetail, Tr('收起后台操作', 'Hide tool calls'),
     Tr('展开后台操作', 'Show tool calls'));
   FChat.SetDetail(FDetail);
-  FTurnInfo.Left := 446;   // 工具行现在是四个按钮，左边界跟着走
-  FTurnInfo.Invalidate;
+  { 左侧只剩一个「+」，宽度不随状态变，提示行的位置不用再算 }
+  RefreshVisionUI;
 end;
 
 procedure TMainForm.ApplySidebar(b: Boolean);
@@ -2778,6 +2834,44 @@ begin
   FInput.Lines.Text := s;
   FInput.SelStart := Length(FInput.Lines.Text);
   FInput.SetFocus;
+end;
+
+{ 「+」菜单：添加入口只剩下一个按钮，点开再选具体是哪种。
+  菜单项在这里重建，晚一点也不行 —— LCL 的菜单命令要等 TrackPopupMenu 返回后
+  才分发，在回调里重建/释放菜单项，那一下点击就石沉大海。 }
+procedure TMainForm.DoPlusMenu(Sender: TObject);
+var
+  p: TPoint;
+
+  procedure Add(const cap: string; fn: TNotifyEvent);
+  var
+    it: TMenuItem;
+  begin
+    it := TMenuItem.Create(FPlusMenu);
+    it.Caption := cap;
+    it.OnClick := fn;
+    FPlusMenu.Items.Add(it);
+  end;
+
+begin
+  if (FPlusMenu = nil) or (FTbPlus = nil) then
+    Exit;
+  while FPlusMenu.Items.Count > 0 do
+    FPlusMenu.Items[0].Free;
+
+  Add(Tr('添加文件…', 'Add files…'), @DoAddFiles);
+  { 看图能力跟着模型走：纯文本会话里既没有 screenshot 工具、也发不了图片附件，
+    这两项就干脆不列出来，免得点了只换来一句「当前模型看不了图」。
+    判断和 RefreshVisionUI 共用 VisionUsable，两处不会说岔。 }
+  if VisionUsable then
+  begin
+    Add(Tr('截图…', 'Screenshot…'), @DoShot);
+    Add(Tr('添加图片…', 'Add image…'), @DoAddImages);
+  end;
+
+  { 贴在按钮左下角弹出，菜单不会压住按钮本身 }
+  p := FTbPlus.ClientToScreen(Point(0, FTbPlus.Height + 2));
+  FPlusMenu.PopUp(p.X, p.Y);
 end;
 
 { 添加文件：只把路径插进输入框，不把正文塞进上下文。
@@ -2820,6 +2914,142 @@ begin
   finally
     dlg.Free;
   end;
+end;
+
+procedure TMainForm.CollectImages(const txt: string; out imgs: TStrArr);
+var
+  i: Integer;
+  ln: string;
+  lines: TStringList;
+begin
+  SetLength(imgs, 0);
+  if TrimU(txt) = '' then
+    Exit;
+  lines := TStringList.Create;
+  try
+    lines.Text := txt;
+    for i := 0 to lines.Count - 1 do
+    begin
+      ln := TrimU(lines[i]);
+      { 只认「整行就是一个图片路径」：正文里顺嘴提到 report.png 不该被当成附件 }
+      if (ln <> '') and IsImageFile(ln) and FileExistsU(ln) then
+      begin
+        SetLength(imgs, Length(imgs) + 1);
+        imgs[High(imgs)] := ln;
+      end;
+    end;
+  finally
+    lines.Free;
+  end;
+end;
+
+procedure TMainForm.DoAddImages(Sender: TObject);
+var
+  dlg: TOpenDialog;
+  paths: TStrArr;
+  imgs: TStrArr;
+  i: Integer;
+  oldText, newText: string;
+begin
+  if not VisionUsable then
+  begin
+    FStatusLabel.Caption := Tr('当前模型不支持看图（或图片上传已关闭），先在设置里换模型或打开开关',
+      'The model cannot see images (or upload is off); switch model or enable it in Settings');
+    Exit;
+  end;
+  dlg := TOpenDialog.Create(Self);
+  try
+    dlg.Title := Tr('添加图片到对话', 'Add images to the chat');
+    dlg.Options := [ofFileMustExist, ofAllowMultiSelect, ofPathMustExist, ofEnableSizing];
+    dlg.Filter := Tr('图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件 (*.*)|*.*',
+      'Images (*.png;*.jpg;*.jpeg;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.bmp;*.gif|All files (*.*)|*.*');
+    if FApp.Hub.ActiveWorkDir <> '' then
+      dlg.InitialDir := FApp.Hub.ActiveWorkDir;
+    if not dlg.Execute then
+      Exit;
+    SetLength(paths, dlg.Files.Count);
+    for i := 0 to dlg.Files.Count - 1 do
+      paths[i] := dlg.Files[i];
+    oldText := FInput.Lines.Text;
+    newText := AppendFilePaths(oldText, paths);
+    if newText = oldText then
+    begin
+      FStatusLabel.Caption := Tr('这些图片已经在输入框里了', 'Those images are already in the box');
+      FInput.SetFocus;
+      Exit;
+    end;
+    FInput.Lines.Text := newText;
+    FInput.SelStart := Length(newText);
+    FInput.SetFocus;
+    CollectImages(newText, imgs);
+    FStatusLabel.Caption := Format(
+      Tr('已选 %d 张图片（共 %d 张），按 Enter 一起发给模型',
+         '%d image(s) picked (%d in total) — press Enter to send them along'),
+      [dlg.Files.Count, Length(imgs)]);
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TMainForm.DoShot(Sender: TObject);
+var
+  path, err: string;
+  res: TSnipResult;
+  oldText, newText: string;
+  one: TStrArr;
+begin
+  if not VisionUsable then
+  begin
+    FStatusLabel.Caption := Tr('当前模型不支持看图（或图片上传已关闭），先在设置里换模型或打开开关',
+      'The model cannot see images (or upload is off); switch model or enable it in Settings');
+    Exit;
+  end;
+  { 框选：遮罩上拖出哪块就截哪块。想整屏就双击（见 wxsnip 里的提示行），
+    所以这里不再提供「不选区直接整屏」的另一条路 —— 两条路只会让人猜。
+    WZXP 自己的窗口（主窗 + 可能的浮窗）由 SnipRegion 在抓屏前统一隐藏、
+    截完恢复 —— 不要在这里再 Hide 主窗，会和那边的枚举隐藏打架。 }
+  res := SnipRegion(FApp.Hub.ActiveWorkDir, path, err);
+  case res of
+    srCancelled:
+      begin
+        FStatusLabel.Caption := Tr('已取消截图', 'Screenshot cancelled');
+        Exit;
+      end;
+    srFailed:
+      begin
+        FStatusLabel.Caption := Tr('截图失败：', 'Screenshot failed: ') + err;
+        Exit;
+      end;
+  end;
+  oldText := FInput.Lines.Text;
+  SetLength(one, 1);
+  one[0] := path;
+  newText := AppendFilePaths(oldText, one);
+  FInput.Lines.Text := newText;
+  FInput.SelStart := Length(newText);
+  FInput.SetFocus;
+  FStatusLabel.Caption := Format(
+    Tr('已截取选区（%s），按 Enter 发给模型',
+       'Selection captured (%s) — press Enter to send'),
+    [ExtractFileName(path)]);
+end;
+
+procedure TMainForm.RefreshVisionUI;
+var
+  ok: Boolean;
+begin
+  ok := VisionUsable;
+  if FTbPlus = nil then
+    Exit;
+  { 「+」按钮本身一直在（添加文件跟能不能看图没关系），变的是菜单里那两项，
+    由 DoPlusMenu 每次弹出时按 VisionUsable 现判。这里只同步悬停提示，
+    免得提示里写着「截图」、点开却没有。
+    提示词那边同步处理（wxprompt.VisionPromptNote 只在能用时拼进 system），
+    不然模型会去调一个没注册的工具。 }
+  if ok then
+    FTbPlus.Hint := Tr('添加文件 / 截图 / 添加图片', 'Add files / Screenshot / Add image')
+  else
+    FTbPlus.Hint := Tr('添加文件', 'Add files');
 end;
 
 procedure TMainForm.DoClearChat(Sender: TObject);
@@ -2936,7 +3166,8 @@ begin
   FTbDetail.Caption := IfThenStr(FDetail, Tr('收起后台操作', 'Hide tool calls'),
     Tr('展开后台操作', 'Show tool calls'));
   FTbClear.Caption := Tr('清空对话', 'Clear chat');
-  FTbFile.Caption := Tr('添加文件', 'Add files');
+  { 「+」的提示随能不能看图变（见 RefreshVisionUI），这里不写死 }
+  RefreshVisionUI;
   FSendBtn.Caption := Tr('发送', 'Send');
   if FBusy then
     FSendBtn.Caption := Tr('插话', 'Interject');

@@ -9,7 +9,7 @@ unit wxprovider;
 interface
 
 uses
-  SysUtils, Classes, fpjson, wxutil, wxjson, wxtypes, wxhttp, wxi18n;
+  SysUtils, Classes, fpjson, wxutil, wxjson, wxtypes, wxhttp, wxi18n, wxvision;
 
 type
   TChatEmit = procedure(const kind, text: string) of object;
@@ -24,6 +24,9 @@ type
     Name: string;
     ContextLen: Integer;
     MaxOutput: Integer;
+    { 这个模型能不能看图。vfUnknown = 接口没说、名字也看不出来，
+      调用方按「可以试」处理（见 wxvision.VisionUsable）。 }
+    Vision: TVisionFlag;
   end;
   TModelInfoArr = array of TModelInfo;
 
@@ -73,6 +76,11 @@ function ParseTokenCount(const s: string): Integer;
     少数网关          cache_read_input_tokens / 顶层 cached_tokens
   没给的缓存字段一律 UsageUnknown(-1)，不要猜成 0。
   抽成公开函数是为了能脱离网络直接单测（tmp/cachetest.pas）。 }
+{ 组装请求体里的 messages 数组。带图的 user 消息写成 content 数组
+  （text 段 + image_url 段），没图的仍是一句纯字符串 —— 老网关只认字符串。
+  和 ParseUsageFromObj 同样抽成公开函数，好脱网单测。 }
+function ToWireMessages(const msgs: TMessageArr): TJSONArray;
+
 function ParseUsageFromObj(u: TJSONObject): TUsage;
 
 { ---- 账户余额查询 -------------------------------------------------
@@ -734,6 +742,7 @@ begin
         mi.Name := '';
         mi.ContextLen := 0;
         mi.MaxOutput := 0;
+        mi.Vision := vfUnknown;
         if jd.JSONType = jtString then
           mi.Name := jd.AsString
         else if jd.JSONType = jtObject then
@@ -749,6 +758,12 @@ begin
           begin
             mi.ContextLen := CtxLenOf(o);
             mi.MaxOutput := MaxOutOf(o);
+            { 接口若显式声明了能不能看图，以接口为准；
+              没声明就按模型名猜（deepseek-chat 没有视觉、gpt-4o 有）。
+              两样都看不出来就留 vfUnknown，让用户试。 }
+            mi.Vision := VisionFromModelJSON(o);
+            if mi.Vision = vfUnknown then
+              mi.Vision := ModelVisionFromName(mi.Name);
           end;
         end;
         mi.Name := TrimU(mi.Name);
@@ -801,6 +816,77 @@ begin
     Models[i] := infos[i].Name;
 end;
 
+{ 把一条带图消息写成 OpenAI 的 content 数组：
+     [ type=text / text=... ,
+       type=image_url / image_url.url=data:image/jpeg;base64,... ]
+
+   文字放最前面：模型先读到「帮我看看这个报错」，再看图，回答才贴题；
+   OpenRouter 之类的网关也要求 text 段在前。
+
+   一张图都读不出来时退化成纯文本 —— 空数组会被判成「content 为空」而 400，
+   而且要在文字里说清「有图没附上」，否则模型会当用户什么都没发。 }
+procedure PutVisionContent(o: TJSONObject; const m: TMessage);
+var
+  i, w, h, nb, failed: Integer;
+  txt, uri, mime, err: string;
+  parts: TJSONArray;
+  tp, iu: TJSONObject;
+begin
+  txt := m.Content;
+  parts := TJSONArray.Create;
+  failed := 0;
+
+  { 开关关掉、或模型明确不支持看图时，一个字节的图片都不发。
+    只靠界面在发送前摘掉图片是不够的：会话里已经存着的旧消息
+    （用户在能看图的模型下发的图）后面每一轮都会被重新组装发出，
+    那样「关掉图片上传」这个开关就等于没关。改发一句说明，
+    模型至少知道「这里本来有图」。 }
+  if not VisionUsable then
+  begin
+    parts.Free;
+    o.Add('content', Trim(txt + #10 + Format(
+      Tr('（原消息附带 %d 张图片，当前已关闭图片上传或模型不支持看图，未发送）',
+         '(%d image(s) were attached but are not sent: image upload is off or the model cannot see images)'),
+      [Length(m.Images)])));
+    Exit;
+  end;
+
+  for i := 0 to High(m.Images) do
+  begin
+    if not VisionDataURIOfFile(m.Images[i], VisionLimitBytes, uri, mime, w, h, nb, err) then
+    begin
+      Inc(failed);
+      Continue;
+    end;
+    tp := TJSONObject.Create;
+    tp.Add('type', 'image_url');
+    iu := TJSONObject.Create;
+    iu.Add('url', uri);
+    tp.Add('image_url', iu);
+    parts.Add(tp);
+  end;
+
+  if parts.Count = 0 then
+  begin
+    parts.Free;
+    if failed > 0 then
+      txt := txt + #10 + Format(
+        Tr('（原附带的 %d 张图片读取失败，没有发给模型）',
+           '(%d attached image(s) could not be read and were not sent)'), [failed]);
+    o.Add('content', Trim(txt));
+    Exit;
+  end;
+
+  if Trim(txt) <> '' then
+  begin
+    tp := TJSONObject.Create;
+    tp.Add('type', 'text');
+    tp.Add('text', txt);
+    parts.Insert(0, tp);
+  end;
+  o.Add('content', parts);
+end;
+
 function ToWireMessages(const msgs: TMessageArr): TJSONArray;
 var
   i, j: Integer;
@@ -815,7 +901,13 @@ begin
     m := msgs[i];
     o := TJSONObject.Create;
     o.Add('role', m.Role);
-    o.Add('content', m.Content);
+    { 有图才发 content 数组，没图一律发纯字符串：
+      数组形式是 OpenAI 的扩展，少数老网关 / 自建代理只认字符串，
+      给纯文本消息套数组会直接 400。}
+    if Length(m.Images) > 0 then
+      PutVisionContent(o, m)
+    else
+      o.Add('content', m.Content);
     if Length(m.ToolCalls) > 0 then
     begin
       tcs := TJSONArray.Create;

@@ -4,7 +4,7 @@
 >
 > Goal: **a desktop-grade small app that stays compatible with older and varied systems, makes AI easy to reach, and lets the model do real work on the local machine.**
 
-Current version **0.49** · single instance · MIT license. The original was a "local HTTP service + browser UI"; this version replaces the UI with a real LCL window, while the tool loop, context folding, skills, memory, MCP, CDP browser automation and native Win32 tools are ported with the same logic.
+Current version **0.52** · single instance · MIT license. The original was a "local HTTP service + browser UI"; this version replaces the UI with a real LCL window, while the tool loop, context folding, skills, memory, MCP, CDP browser automation and native Win32 tools are ported with the same logic.
 
 [中文说明](README.md) · **English**　|　[Project site](https://hl561.github.io/WZXP/)　|　Mirrors: [Gitee](https://gitee.com/null_341_8794/wzxp) · [GitHub](https://github.com/HL561/WZXP)
 
@@ -25,8 +25,7 @@ If you would rather not build it yourself, the packages are published on two mir
 
 | Platform | File | Notes |
 | --- | --- | --- |
-| Windows x86-32 | `WZXP-0.49-Windows-x86_32-Setup.exe` | Installer, installs to `%LOCALAPPDATA%\Programs\WZXP`, no admin rights needed; runs on 64-bit Windows too |
-| Windows x86-32 | `WZXP-0.49-Windows-x86_32-portable.zip` | Unzip and run; copying `wzxp.exe` alone also works |
+| Windows x86-32 | `WZXP-0.52-Windows-x86_32-portable.zip` | Unzip and run; copying `wzxp.exe` alone also works |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.run` | Self-extracting installer, installs to `/opt/wzxp` |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.zip` | Portable: a single executable |
 | Linux i686 | `wzxp-0.49-linux-i686.run` / `wzxp-0.49-linux-i686.zip` | Same, 32-bit |
@@ -38,8 +37,7 @@ Each release also ships a `SHA256SUMS.txt` — check it before installing:
 
 | File | SHA-256 |
 | --- | --- |
-| `WZXP-0.49-Windows-x86_32-Setup.exe` | `27c04646edffc5c9735e55c90c90bfcb6719460fc2b26b84730d6ce70c29315c` |
-| `WZXP-0.49-Windows-x86_32-portable.zip` | `4fce3188a17b627fdc31cfaeb8c32e91794e391d54712b62aaa72a58eb3474de` |
+| `WZXP-0.52-Windows-x86_32-portable.zip` | `ed94b673f941aa96fe46e1123b87a45c4698d4f0b5794557f55c8b0c86f56234` |
 | `wzxp-0.49-linux-x86_64.run` | `532f0d6a453a06dda7733462582c511a282aee76dc8b379a2f283bd53fefa6da` |
 | `wzxp-0.49-linux-x86_64.zip` | `5a6177fc72f434b63a23a153a2b6c2c9f5979678b8daa4917c604618c6fd995b` |
 | `wzxp-0.49-linux-i686.run` | `16011cf00a0927364ed7cfa7f358ee4e91988f7b98ffabe083de8aadc22f9cf2` |

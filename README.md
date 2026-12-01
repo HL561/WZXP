@@ -4,7 +4,7 @@
 > 
 > 目标：**一个能兼容较旧和不同系统的桌面级小应用，方便接入 AI、让模型直接在本机动手干活。**
 
-当前版本 **0.49** · 单实例 · MIT 许可。原版是「本地 HTTP 服务 + 浏览器界面」，本版把 UI 换成真正的 LCL 窗口，工具循环、上下文折叠、技能、记忆、MCP、CDP 浏览器自动化、Win32 原生工具等子系统按原逻辑移植。
+当前版本 **0.52** · 单实例 · MIT 许可。原版是「本地 HTTP 服务 + 浏览器界面」，本版把 UI 换成真正的 LCL 窗口，工具循环、上下文折叠、技能、记忆、MCP、CDP 浏览器自动化、Win32 原生工具等子系统按原逻辑移植。
 
 **中文** · [English](README.en.md)　|　[在线主页](https://hl561.github.io/WZXP/)　|　仓库镜像：[Gitee](https://gitee.com/null_341_8794/wzxp) · [GitHub](https://github.com/HL561/WZXP)
 
@@ -25,8 +25,7 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows x86-32 | `WZXP-0.49-Windows-x86_32-Setup.exe` | 安装程序，装到 `%LOCALAPPDATA%\Programs\WZXP`，不要管理员权限；64 位 Windows 同样能跑 |
-| Windows x86-32 | `WZXP-0.49-Windows-x86_32-portable.zip` | 解压即用，只拷 `wzxp.exe` 也能跑 |
+| Windows x86-32 | `WZXP-0.52-Windows-x86_32-portable.zip` | 解压即用，只拷 `wzxp.exe` 也能跑 |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.run` | 自解压安装器，装到 `/opt/wzxp` |
 | Linux x86-64 | `wzxp-0.49-linux-x86_64.zip` | 绿色包，解压出单个可执行文件 |
 | Linux i686 | `wzxp-0.49-linux-i686.run` / `wzxp-0.49-linux-i686.zip` | 同上，32 位 |
@@ -34,12 +33,13 @@
 
 Linux 与 macOS 的详细步骤在包内的 `INSTALL-Linux.txt`、`INSTALL-macOS.txt`。
 
+> 本次 0.52 只重发了 Windows 包（Linux / macOS 的包仍是 0.49 的产物，没有跟着更新）。
+
 发行版里还带一份 `SHA256SUMS.txt`，下完先核对一下再装：
 
 | 文件 | SHA-256 |
 | --- | --- |
-| `WZXP-0.49-Windows-x86_32-Setup.exe` | `27c04646edffc5c9735e55c90c90bfcb6719460fc2b26b84730d6ce70c29315c` |
-| `WZXP-0.49-Windows-x86_32-portable.zip` | `4fce3188a17b627fdc31cfaeb8c32e91794e391d54712b62aaa72a58eb3474de` |
+| `WZXP-0.52-Windows-x86_32-portable.zip` | `ed94b673f941aa96fe46e1123b87a45c4698d4f0b5794557f55c8b0c86f56234` |
 | `wzxp-0.49-linux-x86_64.run` | `532f0d6a453a06dda7733462582c511a282aee76dc8b379a2f283bd53fefa6da` |
 | `wzxp-0.49-linux-x86_64.zip` | `5a6177fc72f434b63a23a153a2b6c2c9f5979678b8daa4917c604618c6fd995b` |
 | `wzxp-0.49-linux-i686.run` | `16011cf00a0927364ed7cfa7f358ee4e91988f7b98ffabe083de8aadc22f9cf2` |
@@ -125,7 +125,7 @@ memory/schedule.json             定时任务表（结果固定写入 session_id
 │ W  WZXP      │ [引擎·模型] [目录] [工作目的 ▾]              │ 顶栏
 │ DOS·VBS·网页 │  助手回答（Markdown / 代码块 / 工具卡）      │
 │ + 新对话     │  ───────────────────────────────────────── │
-│ 设置         │  [只读模式][后台操作][清空][添加文件]        │ 工具行
+│ 设置         │  [只读模式][后台操作][清空][＋]              │ 工具行
 │              │  [ 输入框：Enter 发送 / Shift+Enter 换行 ]  │
 │ 会话列表     │  状态：引擎 · 目录 · 用量 · 上下文 · 缓存   │
 └──────────────┴────────────────────────────────────────────┘
@@ -136,6 +136,8 @@ memory/schedule.json             定时任务表（结果固定写入 session_id
 - 四套配色（Graphite / Sandstone 默认浅色 / Porcelain / Midnight）、界面与等宽字体、字号、语言均可调，改完立即生效并记住。
 - 助手气泡与工具卡支持拖选复制、双击选中整条、右键复制；长内容折叠与内部滚动，展开收起不跳位。
 - 侧栏品牌行右端的「关于」里有版本、打赏二维码与联系方式；点击邮箱可复制。
+  右上角「检查更新」会问 Gitee / GitHub 上有没有更新的版本；有就下载、自动替换
+  并重启，不用自己去网页下载（配置和会话都在 .wzxp 里，不受影响）。
 
 ## 6. 构建
 

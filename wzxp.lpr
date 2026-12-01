@@ -15,8 +15,8 @@ program wzxp;
 {$R appicon.res}
 
 { 文件属性 → 详细信息（文件说明 / 文件版本 / 产品名 / 版权 / 内部名 …）。
-  version.res 由版本资源脚本生成（版本号取 wxhub.versionText），仓库里直接带着
-  生成好的文件。**别改成写进 appicon.rc** —— fpcres 编 VERSIONINFO 时把字符
+  version.res 由 tools/mkver.py 生成：版本号直接取 wxhub.versionText，文案在脚本
+  顶部的 STRINGS 里。**别改成写进 appicon.rc** —— fpcres 编 VERSIONINFO 时把字符
   串长度按字符数记（标准是字节数），Windows 读出来每个字段尾巴多一个字符。 }
 {$R version.res}
 
@@ -24,7 +24,7 @@ uses
   {$IFDEF UNIX}
   {$IFDEF UseCThreads}cthreads,{$ENDIF}
   {$ENDIF}
-  Interfaces, Forms, SysUtils, wxsingle, wxmain, wxui;
+  Interfaces, Forms, SysUtils, wxsingle, wxmain, wxui, wxupdate;
 
 var
   opt: TWxOptions;
@@ -38,6 +38,9 @@ begin
     连配置文件都不碰，免得两个进程同时写同一份配置。 }
   if not AcquireSingleInstance then
     Halt(0);
+
+  { 上一次「检查更新」可能留下旧 exe / 更新包：此刻旧进程已退干净，清掉 }
+  CleanUpdateLeftovers(ExtractFileDir(ExpandFileName(ParamStr(0))));
 
   opt := NewWxOptions;
   for i := 1 to ParamCount do

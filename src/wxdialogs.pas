@@ -12,7 +12,7 @@ uses
   Dialogs, LCLType, LCLIntf, Clipbrd,
   wxutil, wxjson, fpjson, wxtypes, wxconfig, wxguard, wxcontext, wxtools, wxmemory, wxmemo,
   wxskills, wxmcp, wxsysenv, wxagent, wxprovider, wxhub, wxtheme, wxmain, wxi18n,
-  wxprompt, wxschedule;
+  wxprompt, wxschedule, wxvision, wxupdate, wxsingle;
 
 type
   TDlgPage = (dpSettings, dpTheme, dpTools, dpSkills, dpMemory, dpMCP, dpSchedule, dpDir);
@@ -32,7 +32,7 @@ function ShowHubDialog(hub: THub; app: TWxApp; page: TDlgPage): TDlgResult;
 
 { 关于窗口：软件是干什么的、有哪些特点、打赏二维码、联系方式（海外 PayPal）。
    入口是侧栏「设置」下面那行不显眼的小字（wxui 的 FAboutLink）。
-   二维码来自 exe 资源 WXQR —— 打包前做过简单加密（中间对调 + 逆序）。 }
+   二维码来自 exe 资源 WXQR —— 打包前做过简单加密，见 tools/wxpack.py。 }
 procedure ShowAboutDialog(AOwner: TComponent);
 
 { 工具审批确认框。
@@ -70,12 +70,29 @@ uses
   // 二维码字节从 exe 资源里取，走 wxwintools.ReadRcDataResource（它管着 Win32 那层）。
   wxdraw, wxwintools;
 
+{ 视觉能力下拉（索引 0 自动 / 1 支持 / 2 不支持）与 TVisionFlag 的互转。
+  刻意不用 Ord(TVisionFlag) 直接当下标：枚举顺序变一下就静默错位，而这里
+  错了的表现是「选了支持却仍被判不支持」，很难查。
+  这两个函数的实现在后面（跟 RefreshImageHint 放一起），但 LoadSettings
+  在它们之前就要用，所以先声明。 }
+function VisionModeAt(index: Integer): TVisionFlag; forward;
+function VisionModeIndexOf(f: TVisionFlag): Integer; forward;
+
 type
   { 拉模型列表要联网：DNS 卡住、TLS 握手超时的时候能有几十秒（WinInet 的连接
     超时是 30 秒）。放主线程点一下就能把设置框冻住，所以丢给工作线程，
     界面这边用定时器轮询结果。 }
   TModelFetch = class;
   TBalanceFetch = class;
+
+  { LCL 的 TListBox 建窗口时不带 WS_HSCROLL（stdctrls 里根本没这个词），
+    所以只设 ScrollWidth 只会得到「可以横向滚动但没有滚动条」；
+    记忆列表里的条目又长又不断行，必须让滚动条真的露出来，
+    否则用户只能盲滚。CreateParams 里补上样式，滚动条常驻（用不上时置灰）。 }
+  TWxListBox = class(TListBox)
+  protected
+    procedure CreateParams(var Params: TCreateParams); override;
+  end;
 
   THubDialog = class(TForm)
   private
@@ -119,6 +136,18 @@ type
       工具页不再放同义复选框（两处同义、保存只读一处，勾了会被刷回去）。 }
     FApproval, FApprovalAuto, FCheckPy, FCheckNode, FCheckBash: TWxCheck;
     FKeepInTray: TWxCheck;     // 关窗缩到托盘继续运行（原托盘右键菜单的复选框）
+    { 图片上传：总开关 + 单张图片上限（KB）。
+      上限做成下拉而不是数字框：能用的范围就那么几档，手敲一个 137K
+      既不常见也容易和网关的真实限制对不上。 }
+    FImageUpload: TWxCheck;
+    FImageKB: TComboBox;
+    { 视觉能力手动指派：自动判断 / 支持 / 不支持。自动判断再好也会错，
+      这是给用户的一句话覆盖（写 image.vision）。索引与 VisionModeAt 对应。 }
+    FImageVision: TComboBox;
+    { 框里那个模型的自动判断结果。只用于界面提示，不写进运行状态 ——
+      没点「保存并应用」之前，当前模型并没有换。 }
+    FImageAuto: TVisionFlag;
+    FImageHint: TLabel;        // 「当前模型的看图能力」提示行
     FDepsInfo: TLabel;
     FDepScanned: Boolean;
     FMaxSteps, FWall, FRepeat, FStale, FTokenPct, FTurnCap: TComboBox;
@@ -168,11 +197,11 @@ type
     FMemAll: TWxCheck;
     FMemDir: TLabel;
     FMemInput: TMemo;
-    FMemList: TListBox;
+    FMemList: TWxListBox;
     FMemMsg: TLabel;
     FMemoDir: TLabel;
     FMemoInput: TMemo;
-    FMemoList: TListBox;
+    FMemoList: TWxListBox;
     FMemoMsg: TLabel;
     FMemoAuto: TWxCheck;   // 每轮结束自动记一条对话流水
 
@@ -257,6 +286,9 @@ type
     procedure RefreshSkills;
     procedure RefreshMemory;
     procedure RefreshMCP;
+    { 「当前模型能不能看图」那一行提示。切模型 / 拉到 /models 之后都要刷一次 }
+    procedure RefreshImageHint;
+    procedure OnImageVisionChange(Sender: TObject);
     procedure RefreshDir(const path: string);
 
     procedure OnSave(Sender: TObject);
@@ -329,6 +361,49 @@ type
     property Info: TBalanceInfo read FInfo;
     property Err: string read FErr;
   end;
+
+{ ---- 带水平滚动条的列表框 ---------------------------------------------- }
+
+procedure TWxListBox.CreateParams(var Params: TCreateParams);
+begin
+  inherited CreateParams(Params);
+  { WS_HSCROLL：让系统真的建出水平滚动条本体（LCL 自己不带）；
+    LBS_DISABLENOSCROLL：用不上时把滚动条置灰，而不是抽走 ——
+    否则同一页里有没有滚动条会改变可视行数，看起来像列表在跳。 }
+  Params.Style := Params.Style or WS_HSCROLL or LBS_DISABLENOSCROLL;
+end;
+
+{ 按最长一行算出横向可滚动宽度。不先算这一步，LB_SETHORIZONTALEXTENT
+  不知道内容有多宽，滚动条拖到头也只看得到开头几个字。 }
+procedure FitListScrollWidth(l: TListBox);
+var
+  bmp: TBitmap;
+  i, w, tw: Integer;
+begin
+  if l = nil then
+    Exit;
+  if l.Items.Count = 0 then
+  begin
+    l.ScrollWidth := 0;
+    Exit;
+  end;
+  bmp := TBitmap.Create;
+  try
+    bmp.Canvas.Font.Assign(l.Font);
+    w := 0;
+    for i := 0 to l.Items.Count - 1 do
+    begin
+      tw := bmp.Canvas.TextWidth(l.Items[i]);
+      if tw > w then
+        w := tw;
+    end;
+  finally
+    bmp.Free;
+  end;
+  { 左右各留点余量，再补上竖滚动条的宽度，否则末一个字会贴在边上 }
+  Inc(w, 20);
+  l.ScrollWidth := w;
+end;
 
 const
   dlgH = 640;
@@ -1019,6 +1094,43 @@ begin
     'Minimize to tray after closing the window (uncheck to exit on close)');
   Inc(i);
 
+  { 图片上传：放在托盘开关后面，属于同一类「界面行为」设置 }
+  FImageUpload := TWxCheck.Create(sb);
+  FImageUpload.Parent := sb;
+  FImageUpload.SetBounds(lblX, YOf(i), 640, 20);
+  FImageUpload.Caption := Tr('允许上传图片（截图 / 读取本地图片，需要模型支持视觉理解）',
+    'Allow image upload (screenshot / read local images; the model must be vision-capable)');
+  Inc(i);
+
+  NewLabel(sb, Tr('单张图片上限', 'Max size per image'), lblX, YOf(i) + 4, clDim);
+  FImageKB := TComboBox.Create(sb);
+  FImageKB.Parent := sb;
+  FImageKB.Style := csDropDownList;    // 档位固定，见 wxvision.visionKBOpts
+  FImageKB.SetBounds(fldX, YOf(i), 140, 24);
+  StyleCombo(FImageKB);
+  for j := 0 to High(visionKBOpts) do
+    FImageKB.Items.Add(VisionKBText(visionKBOpts[j]));
+  NewLabel(sb, Tr('超过就在本地缩尺寸、降质量压到上限以内再发，原图不动',
+    'Anything larger is downscaled and re-encoded before sending; the file itself is untouched'),
+    fldX + 150, YOf(i) + 4, clDim);
+  Inc(i);
+
+  { 视觉能力：自动判断经常判不准（新模型、私有部署改名、自建网关），
+    所以给一个手动档。放在下拉里而不是藏进配置文件，是因为用户遇到
+    「明明能看图却说不行」时就在这一页，看不到就等于没有。 }
+  NewLabel(sb, Tr('视觉能力', 'Vision'), lblX, YOf(i) + 4, clDim);
+  FImageVision := TComboBox.Create(sb);
+  FImageVision.Parent := sb;
+  FImageVision.Style := csDropDownList;
+  FImageVision.SetBounds(fldX, YOf(i), 140, 24);
+  StyleCombo(FImageVision);
+  FImageVision.Items.Add(Tr('自动判断', 'Detect automatically'));
+  FImageVision.Items.Add(Tr('支持看图', 'Vision-capable'));
+  FImageVision.Items.Add(Tr('不支持看图', 'No vision'));
+  FImageVision.OnChange := @OnImageVisionChange;
+  FImageHint := NewLabel(sb, '', fldX + 150, YOf(i) + 4, clDim);
+  Inc(i);
+
   NewLabel(sb, Tr('运行环境', 'Runtime'), lblX, YOf(i) + 4, clDim);
   FDepsInfo := NewLabel(sb, Tr('未检测', 'not checked'), fldX, YOf(i) + 4, clDim);
   NewButton(sb, Tr('重新检测', 'Rescan'), fldX + 380, YOf(i) - 2, 90, 26, @OnDepsScan);
@@ -1493,7 +1605,7 @@ begin
   NewButton(sb, Tr('保存到记忆', 'Remember'), lblX, 172, 110, 26, @OnMemAdd);
   NewButton(sb, Tr('删除所选', 'Delete'), lblX + 118, 172, 110, 26, @OnMemDel);
 
-  FMemList := TListBox.Create(sb);
+  FMemList := TWxListBox.Create(sb);
   FMemList.Parent := sb;
   FMemList.SetBounds(lblX, 204, 738, 110);
   StyleList(FMemList);
@@ -1517,7 +1629,7 @@ begin
   FMemoAuto.Caption := Tr('每轮对话自动记一条流水（重启也能接上）',
     'Auto-log one line per turn (survives restarts)');
 
-  FMemoList := TListBox.Create(sb);
+  FMemoList := TWxListBox.Create(sb);
   FMemoList.Parent := sb;
   FMemoList.SetBounds(lblX, 464, 738, 76);
   StyleList(FMemoList);
@@ -2083,6 +2195,11 @@ begin
   FCheckNode.Checked := sn.CheckNode;
   FCheckBash.Checked := sn.CheckBash;
   FKeepInTray.Checked := sn.KeepInTray;
+  FImageUpload.Checked := sn.ImageEnabled;
+  FImageKB.ItemIndex := VisionKBIndex(sn.ImageMaxKB);
+  FImageVision.ItemIndex := VisionModeIndexOf(sn.ImageVision);
+  FImageAuto := FHub.VisionFlagFor(TrimU(FModel.Text));
+  RefreshImageHint;
   { 技能 / 记忆 / MCP 的总开关在各自页上，由 RefreshSkills / RefreshMemory / RefreshMCP
     从运行期状态回填（勾选后立刻生效，所以以运行期为准，而不是配置快照） }
   FMemoOnDemand.Checked := sn.MemoOnDemand;
@@ -2194,6 +2311,11 @@ begin
 
   FModel.Items.Clear;        // 上一个引擎拉回来的模型列表跟这里没关系
   SetLength(FModelInfos, 0); // 元信息也是上一个引擎的，别拿来填窗口
+  { 视觉能力的那张表同样是按引擎拉的（同一个模型名在不同网关后面能力可能不同），
+    切引擎就一起丢掉，避免拿 A 家的「支持」去配 B 家的模型 }
+  FHub.SetVisionHints(nil);
+  FImageAuto := FHub.VisionFlagFor(p.Model);
+  RefreshImageHint;
   FModel.Text := p.Model;
   FBase.Text := p.BaseURL;
   { Key 只回掩码，明文不落到界面。切换后这个框留空 = 不动已存的 Key，
@@ -2259,6 +2381,10 @@ var
 begin
   if FModelLoading then
     Exit;
+  { 换选模型：提示行跟着变，但**不改**运行状态 —— 还没点「保存并应用」，
+    当前模型并没有变。这里只算给界面看，真正生效在 Hub.Apply 那一刻。 }
+  FImageAuto := FHub.VisionFlagFor(TrimU(FModel.Text));
+  RefreshImageHint;
   { 接口没报长度（0）就什么都不做：用户手填的窗口不能被抹掉 }
   ctx := CtxOfModel(TrimU(FModel.Text));
   if ctx <= 0 then
@@ -2304,6 +2430,13 @@ begin
 
   FModelInfos := models;       // 之后换选模型时据此填窗口
   cur := TrimU(FModel.Text);
+  { 拉列表是**只读**动作：把接口自报的视觉能力交给 Hub 存起来就完事，
+    这里不改任何运行状态 —— 用户还没选、没保存，当前模型并没有变。
+    判定统一在「切换模型」那一刻做（Hub.Apply → VisionFlagFor），
+    界面这一行的提示按框里的模型名现算，跟真正生效的口径是同一个函数。 }
+  FHub.SetVisionHints(models);
+  FImageAuto := FHub.VisionFlagFor(cur);
+  RefreshImageHint;
   withCtx := 0;
   FModelLoading := True;
   try
@@ -2653,6 +2786,7 @@ begin
   for i := 0 to High(me) do
     FMemList.Items.Add(Format('%d. [%s] %s', [i + 1, me[i].Date, me[i].Memory]));
   FMemMsg.Caption := Format(Tr('共 %d 条', '%d entries'), [Length(me)]);
+  FitListScrollWidth(FMemList);
 
   m := FHub.ActiveMemo;
   FMemoList.Items.Clear;
@@ -2660,6 +2794,7 @@ begin
   begin
     FMemoDir.Caption := Tr('（本会话暂无摘要目录）', '(no notes folder for this conversation yet)');
     FMemoMsg.Caption := '';
+    FitListScrollWidth(FMemoList);
     Exit;
   end;
   FMemoDir.Caption := m.Dir;
@@ -2676,6 +2811,81 @@ begin
       [FHub.ActiveAgent.MessageCount, Length(mo)])
   else
     FMemoMsg.Caption := Format(Tr('摘要 %d 条（含工作目的）', '%d notes (goal included)'), [Length(mo)]);
+  FitListScrollWidth(FMemoList);
+end;
+
+{ 视觉能力下拉：索引 0 自动 / 1 支持 / 2 不支持。和 TVisionFlag 互转。
+  刻意不用 Ord(TVisionFlag) 直接当下标：枚举顺序变一下就会静默错位，
+  而这里错了的表现是「选了支持却仍被判不支持」，很难查。 }
+function VisionModeAt(index: Integer): TVisionFlag;
+begin
+  case index of
+    1: Result := vfYes;
+    2: Result := vfNo;
+  else
+    Result := vfUnknown;
+  end;
+end;
+
+function VisionModeIndexOf(f: TVisionFlag): Integer;
+begin
+  case f of
+    vfYes: Result := 1;
+    vfNo: Result := 2;
+  else
+    Result := 0;
+  end;
+end;
+
+procedure THubDialog.RefreshImageHint;
+var
+  auto: TVisionFlag;
+  ovr: TVisionFlag;
+  s: string;
+begin
+  if FImageHint = nil then
+    Exit;
+  { 下拉框里选的是「保存后会生效的」，提示行要说清哪个是手动、哪个是自动 }
+  if FImageVision <> nil then
+    ovr := VisionModeAt(FImageVision.ItemIndex)
+  else
+    ovr := VisionOverride;
+  auto := FImageAuto;
+
+  if ovr = vfYes then
+  begin
+    s := Tr('● 已手动设为「支持看图」', '● Manually set to vision-capable');
+    FImageHint.Font.Color := clAccent;
+  end
+  else if ovr = vfNo then
+  begin
+    s := Tr('○ 已手动设为「不支持看图」，截图与读图工具不会注册',
+      '○ Manually set to "no vision": screenshot and read-image tools are not registered');
+    FImageHint.Font.Color := clWarn;
+  end
+  else if auto = vfYes then
+  begin
+    s := Tr('● 自动判断：支持视觉理解', '● Detected: vision-capable');
+    FImageHint.Font.Color := clAccent;
+  end
+  else if auto = vfNo then
+  begin
+    s := Tr('○ 自动判断：不支持看图（判错了就上面改成「支持看图」）',
+      '○ Detected: no vision (switch to "Vision-capable" above if that is wrong)');
+    FImageHint.Font.Color := clWarn;
+  end
+  else
+  begin
+    s := Tr('？ 自动判断不出来，按「可以试」处理：工具照常注册',
+      '? Could not detect; treated as "try it": tools stay registered');
+    FImageHint.Font.Color := clDim;
+  end;
+  FImageHint.Caption := s;
+end;
+
+procedure THubDialog.OnImageVisionChange(Sender: TObject);
+begin
+  RefreshImageHint;
 end;
 
 procedure THubDialog.RefreshMCP;
@@ -2788,11 +2998,18 @@ begin
   u.CheckPython := NewOptBool(FCheckPy.Checked);
   u.CheckNode := NewOptBool(FCheckNode.Checked);
   u.CheckBash := NewOptBool(FCheckBash.Checked);
+  u.ImageEnabled := NewOptBool(FImageUpload.Checked);
+  u.ImageMaxKB := VisionKBAt(FImageKB.ItemIndex);
+  u.ImageVision := VisionModeKey(VisionModeAt(FImageVision.ItemIndex));
   u.KeepInTray := NewOptBool(FKeepInTray.Checked);
   { 总开关取各自页上的那个（工具页的重复复选框已删）。
     点复选框时已经立刻作用到运行期对象了，这里把它一并落到配置里；
     否则保存会被当成「用户关掉了」，勾选当场被刷回去。 }
   u.SkillsEnabled := NewOptBool(FSkAll.Checked);
+  { 逐个技能的开关是「点了就改内存」，落盘靠这里：不带名单的话
+    重开软件会按配置里的旧值（多为空）重新全部启用。 }
+  u.SkillsDisabled := FHub.Skills.DisabledList;
+  u.SkillsDisabledSet := True;
   u.MemoryEnabled := NewOptBool(FMemAll.Checked);
   u.AutoMemo := NewOptBool(FMemoAuto.Checked);
   u.MemoOnDemand := NewOptBool(FMemoOnDemand.Checked);
@@ -4035,7 +4252,7 @@ end;
    关于：软件是干什么的 + 特点清单 + 打赏二维码
    ========================================================= }
 
-{ 资源里那张二维码在打包前做过「中间对调 + 逆序」的简单加密。
+{ 资源里那张二维码在打包前做过「中间对调 + 逆序」的简单加密（tools/wxpack.py）。
    这里是逆运算：先整体逆序拿回 C|A，再把前 n-mid 字节（C）挪到后面接成 A|C。
    两个函数是一对，改脚本就得同步改这里；万一解错了也不用慌 —— LoadWxQr 里
    PNG 解码失败只当「没这张图」，窗口照开。 }
@@ -4183,17 +4400,67 @@ begin
 end;
 
 type
+  { 检查更新跑在后台线程：网络慢的时候不能把关于窗口冻住。
+    结果放在线程自己身上，主线程用定时器轮询 FDone —— 不用 Synchronize，
+    是因为窗口可能已经被用户关掉（对象已销毁），排队过去的回调会踩空。 }
+  TUpdThread = class(TThread)
+  private
+    FLocal: string;
+    FRes: TUpdateCheck;
+    FDone: Boolean;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ALocal: string);
+    property Done: Boolean read FDone;
+    property Res: TUpdateCheck read FRes;
+  end;
+
+  { 下载线程：下载 → 解压 → 摆到程序目录。进度写在自己字段上，
+    主线程按定时器读（同样是「不跨线程碰 UI」那套）。 }
+  TDlThread = class(TThread)
+  private
+    FLatest: string;
+    FDir: string;
+    FPct: Integer;
+    FKb: Integer;
+    FNewExe: string;
+    FErr: string;
+    FOK: Boolean;
+    FDone: Boolean;
+    procedure OnP(Percent, Kb: Integer);
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ALatest, ADir: string);
+    property Pct: Integer read FPct;
+    property Kb: Integer read FKb;
+    property Done: Boolean read FDone;
+    property OK: Boolean read FOK;
+    property NewExe: string read FNewExe;
+    property Err: string read FErr;
+  end;
+
   TAboutForm = class(TForm)
   private
     FQr: TPortableNetworkGraphic;
     FQrRect: TRect;                  // 二维码画在哪（空矩形 = 不画）
     FDiv1, FDiv2: Integer;           // 两条分隔线的 y
+    FBtnUpd: TWxButton;              // 「检查更新」
+    FLblUpd: TLabel;                 // 结果显示在按钮下面一行
+    FTmrUpd: TTimer;                 // 轮询后台线程有没有结果
+    FUpdTh: TUpdThread;              // 正在跑的检查线程
+    FDlTh: TDlThread;                // 正在跑的下载线程
+    FLatestVer: string;              // 查到的新版本号，下载完要用
     procedure DoPaint(Sender: TObject);
     procedure DoKey(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure DoCloseClick(Sender: TObject);
     procedure DoHelpClick(Sender: TObject);  // 打开「使用说明」窗口（资源里的 WXHELP）
     { 点联系方式那行 → 邮箱进剪贴板，并把该行换成「已复制」的确认文案 }
     procedure DoCopyMail(Sender: TObject);
+    { 检查更新：起线程 → 定时器轮询 → 有新版本就问要不要打开发布页 }
+    procedure DoCheckUpdate(Sender: TObject);
+    procedure DoUpdTimer(Sender: TObject);
   public
     constructor CreateDlg;
     destructor Destroy; override;
@@ -4207,6 +4474,65 @@ const
   { 海外收款/联系方式。这是纯文本常量，只在这一处出现：
      改地址就改这里，文案里那条「点一下复制」跟着一起变。 }
   cPayPalMail = 'yuyico123@outlook.com';
+
+constructor TUpdThread.Create(const ALocal: string);
+begin
+  inherited Create(True);
+  { 不能 FreeOnTerminate：Execute 一返回对象就没了，主线程再读 Res 就是
+    在读一块已经释放的内存 —— 表现为 Latest 变成空串、HasNew 还是旧值。
+    正常路径由 DoUpdTimer 读完再 Free；窗口先被关掉时改由 Destroy 交接。 }
+  FreeOnTerminate := False;
+  FLocal := ALocal;
+  FDone := False;
+  Start;
+end;
+
+procedure TUpdThread.Execute;
+begin
+  try
+    FRes := CheckUpdate(FLocal);
+  except
+    on E: Exception do
+    begin
+      FRes.OK := False;
+      FRes.Error := E.Message;
+    end;
+  end;
+  { 最后一步才置位：主线程看到 Done 时，Res 已经写完了 }
+  FDone := True;
+end;
+
+constructor TDlThread.Create(const ALatest, ADir: string);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;   // 同上：结果要等主线程读完再释放
+  FLatest := ALatest;
+  FDir := ADir;
+  FPct := 0;
+  FKb := 0;
+  FDone := False;
+  Start;
+end;
+
+procedure TDlThread.OnP(Percent, Kb: Integer);
+begin
+  FPct := Percent;
+  FKb := Kb;
+end;
+
+procedure TDlThread.Execute;
+begin
+  try
+    FOK := DownloadUpdate(FLatest, FDir, @OnP, FNewExe, FErr);
+  except
+    on E: Exception do
+    begin
+      FOK := False;
+      FErr := E.Message;
+    end;
+  end;
+  FDone := True;
+end;
 
 constructor TAboutForm.CreateDlg;
 var
@@ -4330,11 +4656,54 @@ begin
   NewButton(Self, Tr('使用说明', 'User Guide'), 286, btnY, 112, 30, @DoHelpClick);
   b := NewButton(Self, Tr('关闭', 'Close'), 404, btnY, 96, 30, @DoCloseClick);
   b.Accent := True;
+
+  { 检查更新：摆在标题行右侧那块空白，跟版本号同一屏，找得到也不碍事。
+    结果写在按钮下面一行的小字里（不改按钮文字宽度，也不会把窗口撑开）。 }
+  FBtnUpd := NewButton(Self, Tr('检查更新', 'Check update'), 404, 8, 96, 26, @DoCheckUpdate);
+  FBtnUpd.ShowHint := True;
+  FBtnUpd.Hint := Tr('问一下 Gitee / GitHub 上有没有比当前更新的版本',
+    'Ask Gitee / GitHub whether a newer release exists');
+
+  FLblUpd := NewLabel(Self, '', 404, 38, clDim);
+  SetUiFont(FLblUpd.Font, 8);
+  FLblUpd.AutoSize := False;
+  { 与按钮同宽同左（x=404、宽 96）且居中：文字的水平中心正好落在按钮中心上，
+    文案长短变化时两边一起收放，不会像左/右对齐那样总有一头飘出去。 }
+  FLblUpd.SetBounds(404, 38, 96, 16);
+  FLblUpd.Alignment := taCenter;
+  FLblUpd.ShowHint := True;
+
+  { 200ms 轮询一次后台线程。TTimer 只在检查期间开着，平时不占消息循环。 }
+  FTmrUpd := TTimer.Create(Self);
+  FTmrUpd.Interval := 200;
+  FTmrUpd.Enabled := False;
+  FTmrUpd.OnTimer := @DoUpdTimer;
+
   ActiveControl := b;
 end;
 
 destructor TAboutForm.Destroy;
 begin
+  { 停掉轮询。线程只读写自己的字段，窗口关掉不会碰已销毁的控件；
+    已经跑完的直接释放，还在跑的交给 FreeOnTerminate 自己收尾。 }
+  if FTmrUpd <> nil then
+    FTmrUpd.Enabled := False;
+  if FUpdTh <> nil then
+  begin
+    if FUpdTh.Done then
+      FUpdTh.Free
+    else
+      FUpdTh.FreeOnTerminate := True;
+    FUpdTh := nil;
+  end;
+  if FDlTh <> nil then
+  begin
+    if FDlTh.Done then
+      FDlTh.Free
+    else
+      FDlTh.FreeOnTerminate := True;
+    FDlTh := nil;
+  end;
   inherited Destroy;
   // 控件都销毁完再放图：DoPaint 在销毁过程中不会再被调
   FQr.Free;
@@ -4390,6 +4759,137 @@ begin
   Clipboard.AsText := cPayPalMail;
   if Sender is TLabel then
     TLabel(Sender).Caption := Tr('已复制到剪贴板：', 'Copied: ') + cPayPalMail;
+end;
+
+{ 检查更新：起线程 → 定时器轮询 → 有新版就问问要不要打开发布页。
+   全程不能阻塞关于窗口：网络差的时候用户还得能点「关闭」。 }
+procedure TAboutForm.DoCheckUpdate(Sender: TObject);
+begin
+  { 已经有一次在跑：连点不该起第二个线程 }
+  if FUpdTh <> nil then
+    Exit;
+  FBtnUpd.Enabled := False;
+  FBtnUpd.Caption := Tr('检查中…', 'Checking…');
+  FLblUpd.Caption := '';
+  FLblUpd.Hint := '';
+  FLatestVer := '';
+  FUpdTh := TUpdThread.Create(versionText);
+  FTmrUpd.Enabled := True;
+end;
+
+procedure TAboutForm.DoUpdTimer(Sender: TObject);
+var
+  th: TUpdThread;
+  dl: TDlThread;
+  r: TUpdateCheck;
+  okFlg: Boolean;
+  errMsg, dir: string;
+begin
+  { 下载阶段：进度刷在按钮下面那一行。Pct < 0 表示服务端没给长度，
+    只能显示已经拉回来多少 KB。 }
+  if FDlTh <> nil then
+  begin
+    dl := FDlTh;
+    if not dl.Done then
+    begin
+      if dl.Pct >= 0 then
+        FLblUpd.Caption := Format(Tr('下载中 %d%%', '%d%%'), [dl.Pct])
+      else
+        FLblUpd.Caption := Format(Tr('已下载 %d KB', '%d KB'), [dl.Kb]);
+      Exit;
+    end;
+    FTmrUpd.Enabled := False;
+    FDlTh := nil;
+    { 先把结果拷出来再放线程，顺序反了就是读已释放对象 }
+    okFlg := dl.OK;
+    errMsg := dl.Err;
+    dl.Free;
+
+    FBtnUpd.Enabled := True;
+    FBtnUpd.Caption := Tr('检查更新', 'Check update');
+
+    if not okFlg then
+    begin
+      FLblUpd.Caption := Tr('下载失败', 'Download failed');
+      FLblUpd.Hint := errMsg;
+      MessageDlg(Tr('下载更新失败', 'Update download failed'), errMsg, mtWarning, [mbOK], 0);
+      Exit;
+    end;
+
+    FLblUpd.Caption := Format(Tr('已下载 %s', '%s ready'), [FLatestVer]);
+    if MessageDlg(Tr('更新已就绪', 'Update ready'),
+      Format(Tr('新版本 %s 已下载完成。' + LineEnding + LineEnding +
+        '现在重启并完成更新吗？重启只要几秒，配置和会话都不受影响。',
+        'Version %s has been downloaded.' + LineEnding + LineEnding +
+        'Restart now to finish updating? It takes a few seconds; config and chats are untouched.'),
+        [FLatestVer]),
+      mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+    begin
+      FLblUpd.Caption := Format(Tr('%s 已下载，重启生效', '%s ready'), [FLatestVer]);
+      Exit;
+    end;
+
+    { 先把单实例互斥体放掉：ApplyUpdate 会立刻启动新进程，那时旧进程还活着，
+      互斥体不放新进程会以为「已经有一个在跑」而自己退出。
+      配置项在改动时就已落盘，最后 Halt 不会丢设置。 }
+    dir := ExtractFileDir(ExpandFileName(ParamStr(0)));
+    ReleaseSingleInstance;
+    if ApplyUpdate(dir, errMsg) then
+      Halt(0);
+    { 没换成：把互斥体重新拿回来，程序照常继续用旧版本 }
+    AcquireSingleInstance;
+    FLblUpd.Caption := Tr('更新失败', 'Update failed');
+    FLblUpd.Hint := errMsg;
+    MessageDlg(Tr('更新失败', 'Update failed'), errMsg, mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  { 检查阶段 }
+  th := FUpdTh;
+  if (th = nil) or (not th.Done) then
+    Exit;
+  FTmrUpd.Enabled := False;
+  FUpdTh := nil;
+  r := th.Res;
+  th.Free;
+
+  FBtnUpd.Enabled := True;
+  FBtnUpd.Caption := Tr('检查更新', 'Check update');
+
+  if not r.OK then
+  begin
+    FLblUpd.Caption := Tr('检查失败', 'Check failed');
+    FLblUpd.Hint := r.Error;
+    { 失败原因（超时 / DNS / 证书）藏在悬停提示里没人看得到，直接说出来：
+      检查更新本来就是个「我点了、它得给个说法」的动作。 }
+    MessageDlg(Tr('检查更新失败', 'Update check failed'), r.Error, mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  if not r.HasNew then
+  begin
+    FLblUpd.Caption := Tr('已是最新', 'Up to date');
+    FLblUpd.Hint := Format(Tr('当前 %s，远端 %s', 'Local %s, remote %s'),
+      [versionText, r.Latest]);
+    Exit;
+  end;
+
+  FLblUpd.Caption := Format(Tr('有新版本 %s', 'New: %s'), [r.Latest]);
+  FLatestVer := r.Latest;
+  if MessageDlg(Tr('发现新版本', 'Update available'),
+    Format(Tr('当前版本 %s，远端最新 %s。' + LineEnding + LineEnding +
+      '现在下载并自动更新吗？下载完成后需要重启一次程序。',
+      'You have %s; the latest is %s.' + LineEnding + LineEnding +
+      'Download and update now? The program restarts once when it is done.'),
+      [versionText, r.Latest]),
+    mtConfirmation, [mbYes, mbNo], 0) = mrYes then
+  begin
+    FBtnUpd.Enabled := False;
+    FBtnUpd.Caption := Tr('下载中…', 'Downloading…');
+    FLblUpd.Caption := Tr('准备下载…', 'Preparing…');
+    FDlTh := TDlThread.Create(r.Latest, ExtractFileDir(ExpandFileName(ParamStr(0))));
+    FTmrUpd.Enabled := True;
+  end;
 end;
 
 procedure ShowAboutDialog(AOwner: TComponent);

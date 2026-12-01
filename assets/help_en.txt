@@ -99,6 +99,8 @@ For the meaning, defaults and failure modes of every parameter, see "Settings wi
 - Four themes (Graphite / Sandstone default light / Porcelain / Midnight), UI and monospace fonts, sizes and language are all adjustable and remembered.
 - Assistant bubbles and tool cards support drag-select copy, double-click to select a whole entry, right-click copy; long content folds and scrolls inside without jumping on expand/collapse.
 - The "About" link at the right end of the sidebar brand line holds the version, reward QR code and contact info; click the email to copy it.
+  The "Check update" button at its top-right asks Gitee / GitHub for the newest release tag;
+  when there is one it downloads it, replaces the exe and restarts (config and chats stay in .wzxp).
 
 ## 6. Known limitations
 

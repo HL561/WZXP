@@ -139,6 +139,11 @@ begin
   for i := 0 to High(m.ToolCalls) do
     Result := Result + 4 + EstimateTokens(m.ToolCalls[i].Name) +
       EstimateTokens(m.ToolCalls[i].Arguments);
+  { 图片另算。不为了估长度再解码一遍图，按「一张压到 1600 边长的图 ≈ 1600 token」
+     估：1600×900 约 1900，1024×1024 约 1400，取中间偏上。
+     估高了最多提前折叠一条消息，估低了会真的把请求顶出窗口被接口拒掉。 }
+  if Length(m.Images) > 0 then
+    Result := Result + Length(m.Images) * 1600;
 end;
 
 function ToolsTokens(defs: TJSONArray): Integer;

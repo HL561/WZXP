@@ -52,6 +52,10 @@ type
     Role: string;
     Text: string;
     Fold: Boolean;
+    { 这条消息附了几张图。只用来在气泡末尾补一句「［附带 N 张图片］」——
+      气泡里不画缩略图：聊天区的排版是纯文本流，插图片要把整个
+      LayOutFrom 的高度估算改成「按块类型分别算」，代价远大于收益。 }
+    ImageCount: Integer;
   end;
   THistArr = array of THistItem;
 
@@ -939,6 +943,9 @@ begin
       b := TChatBlock.Create;
       b.Kind := bkUser;
       b.Text := items[i].Text;
+      if items[i].ImageCount > 0 then
+        b.Text := b.Text + #10 + Format(Tr('［附带 %d 张图片］', '[%d image(s) attached]'),
+          [items[i].ImageCount]);
       FBlocks.Add(b);
     end
     else

@@ -1599,7 +1599,10 @@ begin
     Exit;
   p := TJSONObject.Create;
   try
-    p.Add('format', 'png');
+    { 一律 JPEG：浏览器整页截图用 PNG 常有几 MB，模型那边按 KB 限额，
+      转一道 JPEG 既省流量又少一次重压。质量 90 对网页文字够用。 }
+    p.Add('format', 'jpeg');
+    p.Add('quality', 90);
     if fullPage then
       p.Add('captureBeyondViewport', True);
     if not s.Call('Page.captureScreenshot', p.AsJSON, 30000, res, err) then
@@ -1633,7 +1636,7 @@ begin
   full := TrimU(path);
   wd := TrimU(workDir);
   if full = '' then
-    full := PathJoin(TempPathU, 'shot_' + FormatDateTime('yyyymmdd_hhnnss', Now) + '.png')
+    full := PathJoin(TempPathU, 'shot_' + FormatDateTime('yyyymmdd_hhnnss', Now) + '.jpg')
   else if not ((Length(full) > 1) and (full[2] = ':')) then
   begin
     if wd = '' then

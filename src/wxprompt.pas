@@ -21,6 +21,14 @@ function DefaultPromptForLang: string;
   某一槽为空就用该语言的内置默认顶上，绝不把另一语言的原文塞给模型。 }
 function EffectiveSystemPrompt(const zh, en: string): string;
 
+{ 看图（screenshot / read_image）那一条工具说明。
+  **不写进默认提示词**，由 agent 每轮按 VisionUsable 决定拼不拼：
+  这两个工具在「图片上传关着」或「模型不支持视觉」时根本不注册，
+  提示词里还留着它们，模型就会去调一个不存在的工具 —— 白白浪费一轮，
+  用户看到的是一句「工具不存在」。默认是关的，所以默认提示词里没有这一段。
+  返回值自带前导空行（#10#10），直接接在 system 尾部即可。 }
+function VisionPromptNote: string;
+
 implementation
 
 uses
@@ -47,7 +55,7 @@ begin
     '4) python / node：直接执行一段 Python / Node.js 代码（也可用 file 指定已有脚本），返回 stdout 与 stderr。' +
     '数据处理、正则、JSON/CSV、批量改文件、调用本机已装的库，优先用它们，别用 shell 拼字符串硬凑；' +
     '只有本机实测到解释器时，这两个工具才会出现在工具表里。' + #10 +
-    '5) read_file / write_file / list_dir：读写文本文件、列目录（GBK 文件自动转 UTF-8）。' + #10#10 +
+    '5) read_file / write_file / list_dir：读写文本文件、列目录（GBK 文件自动转 UTF-8）。' + #10 +
 
     '工作方式：需要真实系统信息时，先调用工具获取，再根据结果回答；不要凭空猜测文件是否存在或命令结果。' +
     '工具返回错误时，读错误信息并自行修正后重试；同一思路连续失败两次就换方案或直接告诉用户。' +
@@ -104,7 +112,7 @@ begin
     'file edits and installed libraries instead of hand-built shell strings; they only appear ' +
     'when the interpreter was actually detected on this machine.' + #10 +
     '5) read_file / write_file / list_dir: read and write text files and list folders ' +
-    '(GBK files are converted to UTF-8 automatically).' + #10#10 +
+    '(GBK files are converted to UTF-8 automatically).' + #10 +
 
     'How to work: when you need real system information, call a tool and answer from its ' +
     'result; never guess whether a file exists or what a command would print. If a tool ' +
@@ -154,6 +162,24 @@ begin
     Result := DefaultSystemPromptEn
   else
     Result := DefaultSystemPrompt;
+end;
+
+function VisionPromptNote: string;
+begin
+  { 编号接在默认提示词第 5) 条后面；用户自定义提示词时这段接在末尾，
+    编号看起来会有点突兀，但比另起一段不带编号更容易被模型当成工具清单的一员。 }
+  if gLangEn then
+    Result := #10#10 +
+      '6) screenshot / read_image: capture the screen (whole desktop / a named window / a ' +
+      'rectangle) or load a local image; the picture shows up in your next step as an ' +
+      'attachment. Use it when the user says "look at my screen", "can you see this error", ' +
+      '"what is in this image", or pastes an image path. No need to call an image tool again ' +
+      'after a screenshot.'
+  else
+    Result := #10#10 +
+      '6) screenshot / read_image：截图（整屏 / 指定窗口 / 矩形区域）或读取本机图片，' +
+      '图片会作为附件直接出现在你下一轮的视野里。用户说「看看我的屏幕」「这个报错你能看到吗」' +
+      '「这张图里有什么」，或者给了你一条图片路径时用它；截完不需要再调一次读图工具。';
 end;
 
 function EffectiveSystemPrompt(const zh, en: string): string;

@@ -10,7 +10,7 @@ interface
 
 uses
   SysUtils, Classes, SyncObjs, fpjson, wxtypes, wxutil, wxjson, wxprovider,
-  wxtools, wxguard, wxcontext, wxmemo, wxi18n;
+  wxtools, wxguard, wxcontext, wxmemo, wxi18n, wxvision, wxprompt;
 
 const
   evTurnStarted  = 'turn_started';
@@ -58,6 +58,9 @@ type
     Role: string;
     Content: string;
     Fold: Boolean;    // 真 = 历史摘要（早期对话被折叠后的占位）
+    { 用户气泡要显示「附了 N 张图」。只存张数不存路径：重画历史时不需要
+      再去碰磁盘，图也早就发出去了，路径没别的用处。 }
+    ImageCount: Integer;
   end;
   TChatItemArr = array of TChatItem;
 
@@ -195,6 +198,12 @@ type
     procedure ConsumePending;
     { 在持 FMu 的 Run 线程里调：把界面插的话接进本轮消息、发事件、落盘 }
     procedure ConsumeInterjectsLocked(soloOn: Boolean);
+    { 把 screenshot / read_image 攒下的图片补成一条带图的 user 消息。
+      为什么要另起一条消息：OpenAI 协议里图片只能出现在 user 消息的 content
+      数组里，tool 消息的 content 必须是纯文本 —— 直接塞给 tool 消息，
+      轻则网关忽略、重则 400。补在工具结果后面，位置也刚好：
+      模型读到「截图已就绪」这句工具输出，紧接着就看到那张图。 }
+    procedure ConsumeToolImagesLocked(soloOn: Boolean);
     procedure SetSystemLocked(const s: string);
     procedure SnapLocked;
     function SnapshotLocked: TMessageArr;
@@ -314,7 +323,8 @@ type
     { 取走没来得及在当前轮消费的插话，交给界面续成下一轮 }
     function TakeInterjects(out texts: TStrArr): Boolean;
 
-    procedure Run(const userText: string; Emit: TWxEmit);
+    { images 是界面附上来的图片本地路径（可为空）。空数组就是老行为。 }
+    procedure Run(const userText: string; Emit: TWxEmit; const images: TStrArr = nil);
   end;
 
 function MakeTitle(const text: string): string;
@@ -825,6 +835,33 @@ begin
   PersistStepLocked(soloOn);
 end;
 
+procedure TAgent.ConsumeToolImagesLocked(soloOn: Boolean);
+var
+  imgs: TStrArr;
+  i: Integer;
+  m: TMessage;
+  ev: TWxEvent;
+begin
+  if FTools = nil then
+    Exit;
+  imgs := FTools.TakePendingImages;
+  if Length(imgs) = 0 then
+    Exit;
+  { 一条消息最多带 visionMaxPerMessage 张，多的留到下一轮：
+    单条消息里堆六七张图，token 会炸，而且多数网关有硬上限。 }
+  if Length(imgs) > visionMaxPerMessage then
+    SetLength(imgs, visionMaxPerMessage);
+  m := NewMessage(RoleUser, Tr('（这是刚才调用工具拿到的图片）',
+    '(Image from the tool call above)'));
+  for i := 0 to High(imgs) do
+    AttachImage(m, imgs[i]);
+  AddMessage(FMsgs, m);
+  ev := EmptyEvent(evInterject);
+  ev.Text := MessageImageNote(m);
+  SendEvent(ev);
+  PersistStepLocked(soloOn);
+end;
+
 function TAgent.Snapshot: TMessageArr;
 begin
   FMu.Enter;
@@ -842,6 +879,12 @@ var
   i: Integer;
 begin
   full := FSystem;
+  { 看图那一条只在 screenshot / read_image 真的注册时才拼进去。
+    工具不在还留着说明，模型会去调一个不存在的工具，白费一轮还让用户看见
+    「工具不存在」。每轮现算，所以切模型 / 开关图片上传之后自动跟着变。
+    它接在 FSystem 之后、动态段之前，同一状态下逐轮字节一致，不影响缓存。 }
+  if VisionUsable then
+    full := full + VisionPromptNote;
   if Assigned(FCtxFn) then
     full := full + FCtxFn();
   { 按需模式下不注入会话摘要 / 流水：它们每轮都在变，放在 messages[0]
@@ -1129,6 +1172,7 @@ begin
         Result[n].Role := RoleUser;
         Result[n].Content := FMsgs[i].Content;
         Result[n].Fold := IsFoldSummary(FMsgs[i].Content);
+        Result[n].ImageCount := Length(FMsgs[i].Images);
         Inc(n);
         Continue;
       end;
@@ -1138,6 +1182,7 @@ begin
         Result[n].Role := RoleAssistant;
         Result[n].Content := FMsgs[i].Content;
         Result[n].Fold := False;
+        Result[n].ImageCount := 0;
         Inc(n);
       end;
     end;
@@ -1970,7 +2015,7 @@ end;
    主循环
   ========================================================= }
 
-procedure TAgent.Run(const userText: string; Emit: TWxEmit);
+procedure TAgent.Run(const userText: string; Emit: TWxEmit; const images: TStrArr);
 var
   cfg: TGuardConfig;
   g: TTurnGuard;
@@ -1990,6 +2035,7 @@ var
   ev: TWxEvent;
   assistantMsg: TMessage;
   toolMsg: TMessage;
+  userMsg: TMessage;
   soloOld: TMessageArr;
   soloOn: Boolean;
 begin
@@ -2041,7 +2087,24 @@ begin
       end;
 
       SendEvent(EmptyEvent(evTurnStarted));
-      AddMessage(FMsgs, NewMessage(RoleUser, userText));
+      userMsg := NewMessage(RoleUser, userText);
+      { 用户自己附的图挂在这条 user 消息上。超过单条上限的张数直接截断：
+        与其让整轮请求被网关按体积拒掉，不如先发前几张、在文字里说清。 }
+      if Length(images) > 0 then
+      begin
+        for i := 0 to High(images) do
+        begin
+          if Length(userMsg.Images) >= visionMaxPerMessage then
+            Break;
+          AttachImage(userMsg, images[i]);
+        end;
+        if Length(images) > visionMaxPerMessage then
+          userMsg.Content := userMsg.Content + #10 + Format(
+            Tr('（共选了 %d 张图，本次只发送前 %d 张）',
+               '(%d images selected, only the first %d are sent)'),
+            [Length(images), visionMaxPerMessage]);
+      end;
+      AddMessage(FMsgs, userMsg);
       { 提问一进来就落盘：流水先建一条、消息先存一份，模型还没吐字也能看见 }
       LiveLogBegin(MemoClip(userText, 100));
       PersistStepLocked(soloOn);
@@ -2261,6 +2324,9 @@ begin
               AddMessage(FMsgs, toolMsg);
               PersistStepLocked(soloOn);
             end;
+
+            { 工具结果已经都进 FMsgs 了，紧接着把这一批工具要来的图片补上 }
+            ConsumeToolImagesLocked(soloOn);
 
             if (Length(res.ToolCalls) > 0) and (blocked = Length(res.ToolCalls)) then
             begin
