@@ -12,7 +12,7 @@ uses
   Dialogs, LCLType, LCLIntf, Clipbrd,
   wxutil, wxjson, fpjson, wxtypes, wxconfig, wxguard, wxcontext, wxtools, wxmemory, wxmemo,
   wxskills, wxmcp, wxsysenv, wxagent, wxprovider, wxhub, wxtheme, wxmain, wxi18n,
-  wxprompt, wxschedule, wxvision, wxupdate, wxsingle;
+  wxprompt, wxschedule, wxvision, wxupdate, wxsingle, wxmarketui;
 
 type
   TDlgPage = (dpSettings, dpTheme, dpTools, dpSkills, dpMemory, dpMCP, dpSchedule, dpDir);
@@ -62,6 +62,10 @@ function AskConfirm(const head, body, yesCap, noCap: string): Boolean;
    与 AskConfirm 同一套自绘按钮/主题，回车 = 确定、ESC = 取消。
    body 可以传空串（不要那行说明），init 是预填的当前名字。 }
 function AskText(const head, body, init, okCap: string; out value: string): Boolean;
+
+{ 历史会话窗口：只读浏览 <记忆目录>\sessions 下每个会话的摘要与完整内容。
+  root = 记忆根目录（...\.wzxp\memory）。 }
+procedure ShowSessionHistory(const root: string);
 
 implementation
 
@@ -131,7 +135,6 @@ type
       这个标志用来区分「用户在换引擎」和「界面在填数据」 }
     FEngineLoading: Boolean;
     FClearKey, FStream, FReadOnly: TWxCheck;
-    FMemoOnDemand: TWxCheck;   // 会话流水/结论按需：不把它们每轮注入 system（全局记忆照常注入）
     { 技能 / 记忆 / MCP 的总开关只在各自的页上有，见 BuildSkills/BuildMemory/BuildMCP。
       工具页不再放同义复选框（两处同义、保存只读一处，勾了会被刷回去）。 }
     FApproval, FApprovalAuto, FCheckPy, FCheckNode, FCheckBash: TWxCheck;
@@ -191,6 +194,7 @@ type
     FSkPreview: TMemo;
     FSkMsg: TLabel;
     FSkNote: TLabel;      // 装完 / 打开目录之后的一行回执（装在按钮右边）
+    FBrowserEdit: TEdit;  // 工具页：浏览器 exe 路径
     FSkFrom: string;      // 上次装技能用的源目录 / ZIP 所在目录，下次从这里开
 
     // 记忆页
@@ -204,6 +208,8 @@ type
     FMemoList: TWxListBox;
     FMemoMsg: TLabel;
     FMemoAuto: TWxCheck;   // 每轮结束自动记一条对话流水
+    // 记忆页：TabBox（会话摘要 + 完整内容 / 全局记忆）
+    FMemPages: TPageControl;
 
     // 定时任务页
     FSchedStore: TScheduleStore;
@@ -297,7 +303,14 @@ type
     procedure OnDepsScan(Sender: TObject);
     procedure RefreshDeps;
     procedure OnSkReload(Sender: TObject);
+    { 从技能市场安装：开市场窗口，关掉后重扫一遍 }
+    procedure OnSkMarket(Sender: TObject);
     procedure OnSkToggle(Sender: TObject);
+    { 工具页：浏览器 exe 路径（留空 = 自动探测） }
+    procedure OnPickBrowser(Sender: TObject);
+    procedure OnAutoBrowser(Sender: TObject);
+    procedure OnBrowserPathDone(Sender: TObject);
+    procedure ApplyBrowserPath;
     procedure OnSkSel(Sender: TObject);
     procedure OnSkInstallDir(Sender: TObject);
     procedure OnSkInstallZip(Sender: TObject);
@@ -308,6 +321,9 @@ type
     procedure OnMemDel(Sender: TObject);
     procedure OnMemoAdd(Sender: TObject);
     procedure OnMemoDel(Sender: TObject);
+
+    // 记忆页 → 打开独立的历史会话窗口
+    procedure OnOpenHistory(Sender: TObject);
     procedure OnMCPRefresh(Sender: TObject);
     procedure OnMCPStart(Sender: TObject);
     procedure OnDirUp(Sender: TObject);
@@ -515,7 +531,9 @@ begin
   SyncDlgMetrics;
   SetBounds(0, 0, dlgW, dlgH);
   Position := poScreenCenter;
-  BorderStyle := bsSizeable;
+  { 页面里是按固定坐标排的，拉大只会留白；锁死尺寸，不给最大化/拉伸 }
+  BorderStyle := bsSingle;
+  BorderIcons := [biSystemMenu, biMinimize];
   StyleForm(Self);
   FShownTheme := CurrentThemeId;
   FFetch := nil;
@@ -1139,13 +1157,9 @@ begin
   { 技能 / 记忆 / MCP 三个总开关只在各自的页上有（技能页、记忆页、MCP 页），
     这里原来还各有一个同义复选框：两处都能勾，保存时只读这一处，
     在专页上勾完保存就被刷回去。重复的已经删掉，别再搬回来。
-    「按需查询会话流水/结论」只在记忆页出现，这里保留的这条是唯一的入口。 }
-  FMemoOnDemand := TWxCheck.Create(sb);
-  FMemoOnDemand.Parent := sb;
-  FMemoOnDemand.SetBounds(lblX, YOf(i), 640, 20);
-  FMemoOnDemand.Caption := Tr('按需查询会话流水/结论（不每轮注入；全局记忆每轮都注入）',
-    'Look up session log/notes on demand (global memory is always injected)');
-  Inc(i);
+    「按需查询会话流水/结论」（配置键 memo_notes.on_demand，默认 true）已经
+    从界面上撤掉了：这个开关几乎没人会去关，留在界面里只会增加误解，
+    需要改的话直接改配置文件。 }
 
   NewLabel(sb, Tr('系统提示词', 'System prompt'), lblX, YOf(i) + 4, clDim);
   { 提示词跟随界面语言分两份保存；按钮用当前语言的内置默认重置这一份 }
@@ -1506,7 +1520,31 @@ end;
 { ---------------- 工具页 ---------------- }
 
 procedure THubDialog.BuildTools(P: TWinControl);
+var
+  bar: TPanel;
 begin
+  { 顶栏一行：浏览器路径（留空 = 自动探测：固定目录 → 注册表 App Paths）。
+    表单式排布，和下面的工具清单分开，改完立即生效、写进配置 }
+  bar := TPanel.Create(P);
+  bar.Parent := P;
+  bar.Align := alTop;
+  bar.Height := 40;
+  bar.BevelOuter := bvNone;
+  bar.Color := clBg;
+
+  NewLabel(bar, Tr('浏览器路径', 'Browser exe'), 6, 12, clDim);
+  FBrowserEdit := TEdit.Create(bar);
+  FBrowserEdit.Parent := bar;
+  FBrowserEdit.SetBounds(96, 6, 500, 26);
+  StyleEdit(FBrowserEdit);
+  FBrowserEdit.TextHint := Tr('留空 = 自动探测 Chrome / Edge',
+    'Empty = auto-detect Chrome / Edge');
+  if FHub <> nil then
+    FBrowserEdit.Text := FHub.Cfg.BrowserExe;
+  FBrowserEdit.OnEditingDone := @OnBrowserPathDone;
+  NewButton(bar, Tr('浏览…', 'Browse…'), 606, 4, 90, 28, @OnPickBrowser);
+  NewButton(bar, Tr('自动', 'Auto'), 702, 4, 70, 28, @OnAutoBrowser);
+
   FToolsMemo := TMemo.Create(P);
   FToolsMemo.Parent := P;
   FToolsMemo.Align := alClient;
@@ -1537,38 +1575,87 @@ begin
   NewLabel(P, Tr('技能正文（选中后显示）', 'Skill body (select a skill)'), 358, 40, clDim);
   FSkList := TListBox.Create(P);
   FSkList.Parent := P;
-  FSkList.SetBounds(lblX, 58, 330, 418);
+  { 按钮行只往下挪到 500：页签可视高约 533，再往下（试过 520）按钮下沿
+    就被页签底边切掉了。列表/正文顺势长到 436，跟按钮留 6px }
+  FSkList.SetBounds(lblX, 58, 330, 436);
   StyleList(FSkList);
   FSkList.OnClick := @OnSkSel;
 
   FSkPreview := TMemo.Create(P);
   FSkPreview.Parent := P;
-  FSkPreview.SetBounds(358, 58, 398, 418);
+  FSkPreview.SetBounds(358, 58, 398, 436);
   FSkPreview.ScrollBars := ssAutoVertical;
   StyleMemo(FSkPreview, True);
 
-  NewButton(P, Tr('从目录安装', 'From folder'), 16, 486, 104, 26, @OnSkInstallDir);
-  NewButton(P, Tr('从 ZIP 安装', 'From ZIP'), 126, 486, 104, 26, @OnSkInstallZip);
-  NewButton(P, Tr('打开技能目录', 'Open folder'), 236, 486, 112, 26, @OnSkOpenDir);
-  FSkNote := NewLabel(P, Tr('目录或 ZIP 里要有 skill.md', 'Folder or ZIP must contain skill.md'),
-    356, 492, clDim);
+  NewButton(P, Tr('从目录安装', 'From folder'), 16, 500, 104, 26, @OnSkInstallDir);
+  NewButton(P, Tr('从 ZIP 安装', 'From ZIP'), 126, 500, 104, 26, @OnSkInstallZip);
+  NewButton(P, Tr('从市场安装', 'From market'), 236, 500, 110, 26, @OnSkMarket);
+  NewButton(P, Tr('打开技能目录', 'Open folder'), 352, 500, 112, 26, @OnSkOpenDir);
+  { 提示跟在「打开技能目录」右边，和按钮同一行：单独占一行会压到页面底部
+    的状态栏上 }
+  FSkNote := NewLabel(P, Tr('ZIP/目录要有 skill.md', 'ZIP/folder must contain skill.md'),
+    472, 492, clDim);
   FSkNote.AutoSize := False;
-  FSkNote.SetBounds(356, 492, 398, 16);
+  FSkNote.SetBounds(472, 506, 300, 18);
 
-  FSkMsg := NewLabel(P, '', lblX, 516, clWarn);
+  { 「N 个技能」跟着「技能列表」一起看更顺：原来钉在页面底部，
+    容易和状态栏/按钮挤在一起 }
+  FSkMsg := NewLabel(P, '', lblX + 62, 40, clWarn);
 end;
 
 { ---------------- 记忆页 ---------------- }
 
 procedure THubDialog.BuildMemory(P: TWinControl);
 var
+  sh: TTabSheet;
   sb: TScrollBox;
 begin
-  { 这一页原来没有滚动框，内容刚好顶到 498（可视约 526）。加了上面那段
-    「怎么生成 / 怎么注入」的说明之后会超出，所以按设置页的办法套一层
-    滚动框：横条关掉，免得宽度卡边时反复出现把内容整体顶掉一截。 }
-  sb := TScrollBox.Create(P);
-  sb.Parent := P;
+  { 记忆页用 TabBox 分两块：
+      「会话摘要 + 完整内容」——本会话摘要（可手填）+ 打开历史会话窗口
+      「全局记忆」        ——跨会话的长期记忆
+    其它设置页保持原样。 }
+  FMemPages := TPageControl.Create(P);
+  FMemPages.Parent := P;
+  FMemPages.Align := alClient;
+
+  sh := TTabSheet.Create(FMemPages);
+  sh.PageControl := FMemPages;
+  sh.Caption := Tr('会话摘要 + 完整内容', 'Summaries + full content');
+
+  NewButton(sh, Tr('历史会话窗口…', 'History window…'), 590, 8, 150, 26, @OnOpenHistory);
+
+  NewLabel(sh, Tr('摘要按会话存：<工作目录>\.wzxp\memo\<会话 id>.jsonl；完整对话在「历史会话窗口」里按会话浏览。',
+    'Notes are stored per conversation; full transcripts are browsed in the History window.'),
+    16, 14, clDim);
+
+  FMemoDir := NewLabel(sh, '', 16, 42, clDim);
+
+  FMemoInput := TMemo.Create(sh);
+  FMemoInput.Parent := sh;
+  FMemoInput.SetBounds(16, 62, 720, 120);
+  FMemoInput.ScrollBars := ssAutoVertical;
+  StyleInput(FMemoInput);
+
+  NewButton(sh, Tr('记一条摘要', 'Add note'), 16, 190, 110, 26, @OnMemoAdd);
+  NewButton(sh, Tr('删除所选', 'Delete'), 134, 190, 110, 26, @OnMemoDel);
+  FMemoAuto := TWxCheck.Create(sh);
+  FMemoAuto.Parent := sh;
+  FMemoAuto.SetBounds(260, 194, 480, 20);
+  FMemoAuto.Caption := Tr('每轮对话自动记一条流水（重启也能接上）',
+    'Auto-log one line per turn (survives restarts)');
+
+  FMemoList := TWxListBox.Create(sh);
+  FMemoList.Parent := sh;
+  FMemoList.SetBounds(16, 226, 720, 240);
+  StyleList(FMemoList);
+  FMemoMsg := NewLabel(sh, '', 16, 474, clWarn);
+
+  sh := TTabSheet.Create(FMemPages);
+  sh.PageControl := FMemPages;
+  sh.Caption := Tr('全局记忆', 'Global memory');
+
+  sb := TScrollBox.Create(sh);
+  sb.Parent := sh;
   sb.Align := alClient;
   sb.BorderStyle := bsNone;
   sb.Color := clBg;
@@ -1581,10 +1668,9 @@ begin
   FMemAll.OnClick := @OnSkToggle;
 
   FMemDir := NewLabel(sb, '', 190, 15, clDim);
+  FMemDir.AutoSize := False;
+  FMemDir.SetBounds(190, 15, 520, 18);
 
-  { 生成方式与注入方式写在这里，是因为这一页只有「存了什么」和「怎么存」，
-    看不到「怎么用」——用户很容易以为记忆会自动进系统提示（全局记忆会，
-    会话流水 / 结论不会）。 }
   NewLabel(sb, Tr('生成：模型判断值得长期记住时调 memory_add 写入；也可以在上面手填一条。',
     'Made by: the model calls memory_add for facts worth keeping; you can also type one below.'),
     lblX, 40, clDim);
@@ -1599,41 +1685,19 @@ begin
     lblX, 100, clDim);
   FMemInput := TMemo.Create(sb);
   FMemInput.Parent := sb;
-  FMemInput.SetBounds(lblX, 120, 738, 48);
+  FMemInput.SetBounds(lblX, 120, 720, 90);
   FMemInput.ScrollBars := ssAutoVertical;
   StyleInput(FMemInput);
-  NewButton(sb, Tr('保存到记忆', 'Remember'), lblX, 172, 110, 26, @OnMemAdd);
-  NewButton(sb, Tr('删除所选', 'Delete'), lblX + 118, 172, 110, 26, @OnMemDel);
+  NewButton(sb, Tr('保存到记忆', 'Remember'), lblX, 216, 110, 26, @OnMemAdd);
+  NewButton(sb, Tr('删除所选', 'Delete'), lblX + 118, 216, 110, 26, @OnMemDel);
 
   FMemList := TWxListBox.Create(sb);
   FMemList.Parent := sb;
-  FMemList.SetBounds(lblX, 204, 738, 110);
+  FMemList.SetBounds(lblX, 248, 720, 240);
   StyleList(FMemList);
-  FMemMsg := NewLabel(sb, '', lblX, 318, clWarn);
+  FMemMsg := NewLabel(sb, '', lblX, 496, clWarn);
 
-  NewLabel(sb, Tr('本会话摘要（这件事的进展，换会话不串、换目录不丢）', 'Notes for this conversation (progress that stays with it)'),
-    lblX, 342, clDim);
-  FMemoDir := NewLabel(sb, '', lblX, 362, clDim);
-  FMemoInput := TMemo.Create(sb);
-  FMemoInput.Parent := sb;
-  FMemoInput.SetBounds(lblX, 382, 738, 44);
-  FMemoInput.ScrollBars := ssAutoVertical;
-  StyleInput(FMemoInput);
-  NewButton(sb, Tr('记一条摘要', 'Add note'), lblX, 430, 110, 26, @OnMemoAdd);
-  NewButton(sb, Tr('删除所选', 'Delete'), lblX + 118, 430, 110, 26, @OnMemoDel);
-  FMemoAuto := TWxCheck.Create(sb);
-  FMemoAuto.Parent := sb;
-  { 宽 330 时 12pt 英文的「(survives restarts)」会被自身宽度截成「(survives rest:」，
-    这行标题不长、右边也还有空间，给到 480 就不截了。 }
-  FMemoAuto.SetBounds(lblX + 240, 434, 480, 20);
-  FMemoAuto.Caption := Tr('每轮对话自动记一条流水（重启也能接上）',
-    'Auto-log one line per turn (survives restarts)');
-
-  FMemoList := TWxListBox.Create(sb);
-  FMemoList.Parent := sb;
-  FMemoList.SetBounds(lblX, 464, 738, 76);
-  StyleList(FMemoList);
-  FMemoMsg := NewLabel(sb, '', lblX, 546, clWarn);
+  FMemPages.ActivePageIndex := 0;
 end;
 
 { ---------------- MCP 页 ---------------- }
@@ -2202,7 +2266,6 @@ begin
   RefreshImageHint;
   { 技能 / 记忆 / MCP 的总开关在各自页上，由 RefreshSkills / RefreshMemory / RefreshMCP
     从运行期状态回填（勾选后立刻生效，所以以运行期为准，而不是配置快照） }
-  FMemoOnDemand.Checked := sn.MemoOnDemand;
   FSys.Lines.Text := sn.SystemText;
   FSysLangEn := gLangEn;
   FSysHasOther := False;
@@ -3012,7 +3075,7 @@ begin
   u.SkillsDisabledSet := True;
   u.MemoryEnabled := NewOptBool(FMemAll.Checked);
   u.AutoMemo := NewOptBool(FMemoAuto.Checked);
-  u.MemoOnDemand := NewOptBool(FMemoOnDemand.Checked);
+  // 按需查询会话流水/结论（memo_notes.on_demand）只在配置文件里设，界面不再改它
   u.MCPEnabled := NewOptBool(FMcpAll.Checked);
   u.Guard := NewOptBool(FGuard.Checked);
   u.GuardNoBudget := NewOptBool(FNoBudget.Checked);
@@ -3161,6 +3224,47 @@ begin
   FSkMsg.Caption := Tr('已重新扫描', 'Rescanned');
 end;
 
+{ 浏览器路径：只写配置 + 交给 wxbrowser（下次启动浏览器时按它找；
+  文件不存在会自动退回探测，不会卡死） }
+procedure THubDialog.ApplyBrowserPath;
+begin
+  if (FHub = nil) or (FBrowserEdit = nil) then
+    Exit;
+  FHub.SetBrowserExe(TrimU(FBrowserEdit.Text));
+  FBrowserEdit.Text := FHub.Cfg.BrowserExe;
+end;
+
+procedure THubDialog.OnBrowserPathDone(Sender: TObject);
+begin
+  ApplyBrowserPath;
+end;
+
+procedure THubDialog.OnAutoBrowser(Sender: TObject);
+begin
+  if FBrowserEdit <> nil then
+    FBrowserEdit.Text := '';
+  ApplyBrowserPath;
+end;
+
+procedure THubDialog.OnPickBrowser(Sender: TObject);
+var
+  d: TOpenDialog;
+begin
+  d := TOpenDialog.Create(nil);
+  try
+    d.Title := Tr('选择浏览器（chrome.exe / msedge.exe）', 'Pick a browser exe');
+    d.Filter := Tr('浏览器|chrome.exe;msedge.exe;chromium.exe|所有程序 (*.exe)|*.exe',
+      'Browser|chrome.exe;msedge.exe;chromium.exe|Programs (*.exe)|*.exe');
+    if d.Execute then
+    begin
+      FBrowserEdit.Text := d.FileName;
+      ApplyBrowserPath;
+    end;
+  finally
+    d.Free;
+  end;
+end;
+
 procedure THubDialog.OnSkToggle(Sender: TObject);
 var
   ls: TSkillEntryArr;
@@ -3272,6 +3376,16 @@ end;
 
 { 从 ZIP 安装：解压到临时目录后再走「从目录安装」那套识别逻辑，
    所以单技能包（foo/skill.md）和整包（skills/foo/skill.md）都能装。 }
+{ 技能市场：独立窗口（wxmarketui），装完由它自己调 store 落盘，
+  关掉后这里重扫一遍列表与计数，省得用户再点「重新扫描」 }
+procedure THubDialog.OnSkMarket(Sender: TObject);
+begin
+  if FHub = nil then
+    Exit;
+  ShowMarketDialog(FHub.Skills, False);
+  RefreshSkills;
+end;
+
 procedure THubDialog.OnSkInstallZip(Sender: TObject);
 var
   src, err: string;
@@ -4906,6 +5020,704 @@ begin
   end;
 end;
 
+
+
+
+
+
+{ ================== 历史会话窗口 ================== }
+
+type
+  { 按截图做的独立窗口：顶部工具条 + 两个页签（会话摘要 + 完整内容 / 全局记忆）。
+    页一左边是「会话列表」（底下还有一颗打开会话目录的按钮），右边是阅读视图 /
+    原始 JSONL 两种模式加一条会话信息行；页二显示全局记忆条目。 }
+  TSessionHistoryForm = class(TForm)
+  private
+    FRoot: string;
+    FPages: TPageControl;
+    FList: TListBox;
+    FIds: TStringList;
+    FText: TMemo;
+    FMemText: TMemo;
+    FSum, FInfo: TLabel;
+    FSearch: TEdit;
+    FShowSys: TWxCheck;
+    FRbRead, FRbRaw: TRadioButton;
+    FBtnSummary: TWxButton;
+    FRaw: Boolean;
+    FShowSummary: Boolean;   // True = 正文区显示的是摘要（再点一次回到完整内容）
+    procedure LoadList;
+    procedure FillText;
+    procedure FillGlobal;
+    procedure OnSel(Sender: TObject);
+    procedure OnRefresh(Sender: TObject);
+    procedure OnOpenDir(Sender: TObject);
+    procedure OnOpenSessionDir(Sender: TObject);
+    procedure OnCopy(Sender: TObject);
+    procedure OnExport(Sender: TObject);
+    procedure OnFind(Sender: TObject);
+    procedure OnClear(Sender: TObject);
+    procedure OnShowSys(Sender: TObject);
+    procedure OnMode(Sender: TObject);
+    procedure OnSummary(Sender: TObject);
+    procedure OnPageChange(Sender: TObject);
+  public
+    constructor CreateDlg(const root: string);
+  end;
+
+constructor TSessionHistoryForm.CreateDlg(const root: string);
+var
+  sh, sh2: TTabSheet;
+  pnlLeft, pnlRight, pnlTools, pnlInfo, pnlActions: TPanel;
+  lbl: TLabel;
+  b: TWxButton;
+begin
+  inherited CreateNew(nil);
+  FRoot := root;
+  Caption := Tr('历史会话 — ', 'History — ') + versionText;
+  BorderStyle := bsSizeable;
+  Position := poScreenCenter;
+  ClientWidth := 900;
+  ClientHeight := 640;
+  StyleForm(Self);
+  FIds := TStringList.Create;
+
+  // ---- 顶部工具条（页签外面，两页共用） ----
+  b := NewButton(Self, Tr('刷新', 'Refresh'), 12, 8, 68, 26, @OnRefresh);
+  b := NewButton(Self, Tr('打开记忆目录', 'Open folder'), 84, 8, 108, 26, @OnOpenDir);
+  NewLabel(Self, Tr('搜索', 'Find'), 202, 13, clDim);
+  FSearch := NewEdit(Self, 238, 10, 160, '');
+  NewButton(Self, Tr('查找', 'Find'), 404, 8, 60, 26, @OnFind);
+  NewButton(Self, Tr('清除', 'Clear'), 468, 8, 60, 26, @OnClear);
+  { 统计行靠右对齐：原来跟着文字自动变宽、又只锚了右边，文字一长就顶着
+    「清除」按钮往左长，压成一团。改成固定宽度的右对齐标签，永远不会越界。 }
+  FSum := NewLabel(Self, '', 590, 13, clDim);
+  FSum.AutoSize := False;
+  FSum.SetBounds(590, 13, 296, 18);
+  FSum.Alignment := taRightJustify;
+  FSum.Anchors := [akTop, akRight];
+
+  FPages := TPageControl.Create(Self);
+  FPages.Parent := Self;
+  FPages.SetBounds(8, 42, 884, 590);
+  FPages.Anchors := [akLeft, akTop, akRight, akBottom];
+  FPages.OnChange := @OnPageChange;
+
+  // ---- 页一：会话摘要 + 完整内容 ----
+  sh := TTabSheet.Create(FPages);
+  sh.PageControl := FPages;
+  sh.Caption := Tr('会话摘要 + 完整内容', 'Summaries + full content');
+
+  { 用面板 + Align 切分，而不是一堆 Anchors：窗口拉大时左栏固定、右栏自己长，
+    中间的正文（TMemo）永远填满剩余空间 —— 锚点那套在页签里不太靠谱。 }
+  pnlLeft := TPanel.Create(sh);
+  pnlLeft.Parent := sh;
+  pnlLeft.Align := alLeft;
+  pnlLeft.Width := 262;
+  pnlLeft.BevelOuter := bvNone;
+  pnlLeft.Color := clBg;
+
+  lbl := NewLabel(pnlLeft, Tr('会话列表', 'Conversations'), 6, 4, clDim);
+
+  b := NewButton(pnlLeft, Tr('打开会话目录', 'Open conversation folder'), 6, 500, 250, 26, @OnOpenSessionDir);
+  b.Align := alBottom;
+
+  FList := TListBox.Create(pnlLeft);
+  FList.Parent := pnlLeft;
+  FList.Align := alClient;
+  FList.BorderSpacing.Top := 24;      // 给上面那行「会话列表」让位
+  FList.BorderSpacing.Left := 6;
+  FList.BorderSpacing.Right := 6;
+  StyleList(FList);
+  FList.OnClick := @OnSel;
+
+  pnlRight := TPanel.Create(sh);
+  pnlRight.Parent := sh;
+  pnlRight.Align := alClient;
+  pnlRight.BevelOuter := bvNone;
+  pnlRight.Color := clBg;
+
+  pnlTools := TPanel.Create(pnlRight);
+  pnlTools.Parent := pnlRight;
+  pnlTools.Align := alTop;
+  pnlTools.Height := 34;
+  pnlTools.BevelOuter := bvNone;
+  pnlTools.Color := clBg;
+
+  FRbRead := TRadioButton.Create(pnlTools);
+  FRbRead.Parent := pnlTools;
+  FRbRead.SetBounds(4, 6, 88, 20);
+  FRbRead.Caption := Tr('阅读视图', 'Reading view');
+  FRbRead.Checked := True;
+  FRbRead.OnClick := @OnMode;
+
+  FRbRaw := TRadioButton.Create(pnlTools);
+  FRbRaw.Parent := pnlTools;
+  FRbRaw.SetBounds(96, 6, 96, 20);
+  FRbRaw.Caption := Tr('原始 JSONL', 'Raw JSONL');
+  FRbRaw.OnClick := @OnMode;
+
+  FShowSys := TWxCheck.Create(pnlTools);
+  FShowSys.Parent := pnlTools;
+  FShowSys.SetBounds(200, 6, 210, 20);
+  FShowSys.Caption := Tr('显示系统提示词', 'Show system prompt');
+  FShowSys.OnClick := @OnShowSys;
+
+  { 三个动作按钮放在一个靠右的面板里、用固定坐标排：
+    原来直接给按钮挂 akRight 锚点，面板还没定宽时算出来的偏移量是错的，
+    结果按钮被推到可视区外面（看着就像「按钮不见了」）。 }
+  pnlActions := TPanel.Create(pnlTools);
+  pnlActions.Parent := pnlTools;
+  pnlActions.Align := alRight;
+  pnlActions.Width := 280;
+  pnlActions.BevelOuter := bvNone;
+  pnlActions.Color := clBg;
+
+  FBtnSummary := NewButton(pnlActions, Tr('查看摘要', 'Summary'), 4, 4, 82, 24, @OnSummary);
+  b := NewButton(pnlActions, Tr('复制', 'Copy'), 90, 4, 58, 24, @OnCopy);
+  b := NewButton(pnlActions, Tr('导出为文本', 'Export'), 152, 4, 120, 24, @OnExport);
+
+  pnlInfo := TPanel.Create(pnlRight);
+  pnlInfo.Parent := pnlRight;
+  pnlInfo.Align := alTop;
+  pnlInfo.Height := 20;
+  pnlInfo.BevelOuter := bvNone;
+  pnlInfo.Color := clBg;
+  FInfo := NewLabel(pnlInfo, '', 4, 2, clDim);
+
+  FText := TMemo.Create(pnlRight);
+  FText.Parent := pnlRight;
+  FText.Align := alClient;
+  FText.ReadOnly := True;
+  { 不要横向滚动条：长行直接折行显示，否则一条长命令/长 JSON 得一直往右拖 }
+  FText.ScrollBars := ssAutoVertical;
+  FText.WordWrap := True;
+  StyleInput(FText);
+
+  // ---- 页二：全局记忆 ----
+  sh2 := TTabSheet.Create(FPages);
+  sh2.PageControl := FPages;
+  sh2.Caption := Tr('全局记忆', 'Global memory');
+
+  FMemText := TMemo.Create(sh2);
+  FMemText.Parent := sh2;
+  FMemText.Align := alClient;
+  FMemText.ReadOnly := True;
+  FMemText.ScrollBars := ssAutoVertical;
+  FMemText.WordWrap := True;
+  StyleInput(FMemText);
+
+  FPages.ActivePage := sh;
+  LoadList;
+  FillGlobal;
+end;
+
+function HistDeriveTitle(const jsonl: string): string; forward;
+
+{ 列 sessions 下的会话目录，按 messages.jsonl 最后修改时间倒序；
+  标题优先用会话标题（session.json 的 title，没有就用首条用户消息）。 }
+procedure TSessionHistoryForm.LoadList;
+type
+  TItem = record
+    id, title: string;
+    mt: TDateTime;
+    size: Int64;
+    cnt: Integer;
+  end;
+var
+  arr: array of TItem;
+  sr: TSearchRec;
+  i, j, n, totalMsgs: Integer;
+  base, mp, sp, txt: string;
+  d: TJSONData;
+  tmp: TItem;
+begin
+  SetLength(arr, 0);
+  totalMsgs := 0;
+  base := PathJoin(FRoot, 'sessions');
+  if FindFirst(PathJoin(base, '*'), faDirectory, sr) = 0 then
+  try
+    repeat
+      if ((sr.Attr and faDirectory) <> 0) and (sr.Name <> '.') and (sr.Name <> '..') then
+      begin
+        mp := PathJoin(PathJoin(base, sr.Name), 'messages.jsonl');
+        if FileExistsU(mp) then
+        begin
+          n := Length(arr);
+          SetLength(arr, n + 1);
+          arr[n].id := sr.Name;
+          arr[n].mt := FileDateToDateTime(FileAge(mp));
+          arr[n].size := FileSizeU(mp);
+          arr[n].title := '';
+          // messages.jsonl 一行一条消息：数行就是数消息
+          txt := ReadFileText(mp);
+          arr[n].cnt := Length(txt.Split([#10])) - 1;
+          if arr[n].cnt < 0 then
+            arr[n].cnt := 0;
+          // 先按首条用户消息给个标题，下面 session.json 里有 title 会覆盖掉
+          arr[n].title := HistDeriveTitle(txt);
+          Inc(totalMsgs, arr[n].cnt);
+          sp := PathJoin(PathJoin(base, sr.Name), 'session.json');
+          if FileExistsU(sp) then
+            try
+              d := GetJSON(ReadFileText(sp));
+              try
+                if d.JSONType = jtObject then
+                  if Trim(TJSONObject(d).Get('title', '')) <> '' then
+                    arr[n].title := Trim(TJSONObject(d).Get('title', ''));
+              finally
+                d.Free;
+              end;
+            except
+              // 配置坏了不影响看消息
+            end;
+        end;
+      end;
+    until FindNext(sr) <> 0;
+  finally
+    FindClose(sr);
+  end;
+
+  for i := 1 to High(arr) do
+  begin
+    tmp := arr[i];
+    j := i - 1;
+    while (j >= 0) and (arr[j].mt < tmp.mt) do
+    begin
+      arr[j + 1] := arr[j];
+      Dec(j);
+    end;
+    arr[j + 1] := tmp;
+  end;
+
+  FList.Items.BeginUpdate;
+  try
+    FList.Items.Clear;
+    FIds.Clear;
+    for i := 0 to High(arr) do
+    begin
+      if arr[i].title = '' then
+        FList.Items.Add(FormatDateTime('mm-dd hh:nn', arr[i].mt) + '  ' +
+          Format('%.0fKB', [arr[i].size / 1024]) + '  ' + arr[i].id)
+      else
+        FList.Items.Add(FormatDateTime('mm-dd hh:nn', arr[i].mt) + '  ' +
+          Format('%.0fKB', [arr[i].size / 1024]) + '  ' + arr[i].title);
+      FIds.Add(arr[i].id);
+    end;
+  finally
+    FList.Items.EndUpdate;
+  end;
+
+  FSum.Caption := Format(Tr('共 %d 个会话 · %d 条消息', '%d conversations · %d messages'),
+    [FList.Items.Count, totalMsgs]);
+  if FList.Items.Count > 0 then
+  begin
+    FList.ItemIndex := 0;
+    FillText;
+  end
+  else
+  begin
+    FText.Lines.Clear;
+    FInfo.Caption := Tr('记忆目录里还没有会话存档。', 'No conversation archives yet.');
+  end;
+end;
+
+{ 会话标题：优先 session.json 里的 title（用户改过名才有），
+  没有就用第一条用户消息当标题 —— 与侧栏的自动标题观感一致。 }
+function HistDeriveTitle(const jsonl: string): string;
+var
+  ln, ln2, c, line: string;
+  d: TJSONData;
+begin
+  Result := '';
+  for ln in jsonl.Split([#10]) do
+  begin
+    if (ln = '') or (Pos('"role":"user"', ln) = 0) then
+      Continue;
+    try
+      d := GetJSON(ln);
+    except
+      Continue;
+    end;
+    try
+      if d.JSONType <> jtObject then
+        Continue;
+      c := TJSONObject(d).Get('content', '');
+    finally
+      d.Free;
+    end;
+    // 内容里可能整行都是图片路径，那种行不算标题
+    for ln2 in c.Split([#10]) do
+    begin
+      line := Trim(ln2);
+      if (line = '') or (Pos(':\', line) = 2) or (Pos(':/', line) = 2) then
+        Continue;
+      Result := line;
+      Break;
+    end;
+    if Result <> '' then
+      Break;
+  end;
+  if Length(Result) > 40 then
+    Result := Copy(Result, 1, 40) + '…';
+end;
+
+function HistSessionFile(const root, id: string): string;
+begin
+  Result := PathJoin(PathJoin(PathJoin(root, 'sessions'), id), 'messages.jsonl');
+end;
+
+{ 页二：把全局记忆读出来（只读展示，编辑在设置页的记忆页里） }
+procedure TSessionHistoryForm.FillGlobal;
+var
+  mp, ln: string;
+  d: TJSONData;
+  t: TStringList;
+  cnt: Integer;
+begin
+  mp := PathJoin(PathJoin(FRoot, 'global'), 'memory.jsonl');
+  t := TStringList.Create;
+  try
+    t.Add(Tr('全局记忆（跨会话，长期成立的事实与偏好）', 'Global memory (facts that hold across conversations)'));
+    t.Add(Tr('文件：', 'File: ') + mp);
+    t.Add('');
+    cnt := 0;
+    if FileExistsU(mp) then
+      for ln in ReadFileText(mp).Split([#10]) do
+      begin
+        if Trim(ln) = '' then
+          Continue;
+        try
+          d := GetJSON(ln);
+        except
+          Continue;
+        end;
+        try
+          if d.JSONType = jtObject then
+          begin
+            Inc(cnt);
+            t.Add('• [' + TJSONObject(d).Get('date', '') + '] ' + TJSONObject(d).Get('memory', ''));
+          end;
+        finally
+          d.Free;
+        end;
+      end;
+    if cnt = 0 then
+      t.Add(Tr('（还没有全局记忆条目）', '(no global memory entries yet)'));
+    FMemText.Lines.Assign(t);
+    FMemText.SelStart := 0;
+  finally
+    t.Free;
+  end;
+end;
+
+procedure TSessionHistoryForm.FillText;
+var
+  k, i, n: Integer;
+  id, path, txt: string;
+  msgs: TMessageArr;
+  t: TStringList;
+  chars: Int64;
+begin
+  k := FList.ItemIndex;
+  if (k < 0) or (k >= FIds.Count) then
+    Exit;
+  // 只要重新渲染完整内容，就把「正在看摘要」的状态复位
+  FShowSummary := False;
+  if FBtnSummary <> nil then
+    FBtnSummary.Caption := Tr('查看摘要', 'Summary');
+  id := FIds[k];
+  path := HistSessionFile(FRoot, id);
+
+  FText.Lines.BeginUpdate;
+  try
+    if FRaw then
+    begin
+      FText.Lines.Text := ReadFileText(path);
+      FInfo.Caption := Format(Tr('session %s    原始 JSONL：%d 行 · %.1f KB',
+        'session %s    raw JSONL: %d lines, %.1f KB'),
+        [id, FText.Lines.Count, FileSizeU(path) / 1024]);
+    end
+    else
+    begin
+      msgs := MessagesFromJSONL(ReadFileText(path));
+      t := TStringList.Create;
+      try
+        t.Add('──── session ' + id + ' ────');
+        t.Add(Tr('会话文件：', 'File: ') + path);
+        t.Add(Format(Tr('消息数 %d    字符数 %d    文件大小 %.1f KB',
+          'Messages %d    chars %d    size %.1f KB'),
+          [Length(msgs), Length(ReadFileText(path)), FileSizeU(path) / 1024]));
+        t.Add('');
+        n := 0;
+        chars := 0;
+        for i := 0 to High(msgs) do
+        begin
+          if (msgs[i].Role = 'system') and (not FShowSys.Checked) then
+            Continue;
+          Inc(n);
+          if msgs[i].Name <> '' then
+            t.Add('—— [' + IntToStr(n) + '] ' + msgs[i].Role + ' · ' + msgs[i].Name + ' ——')
+          else
+            t.Add('—— [' + IntToStr(n) + '] ' + msgs[i].Role + ' ——');
+          txt := msgs[i].Content;
+          Inc(chars, Length(txt));
+          if Trim(txt) = '' then
+            txt := Tr('（空）', '(empty)');
+          if Length(txt) > 20000 then
+            txt := Copy(txt, 1, 20000) + #10 +
+              Format(Tr('……（已截断，原文 %d 字符）', '... (truncated, %d chars)'),
+                [Length(msgs[i].Content)]);
+          t.Add(txt);
+          if Length(msgs[i].Images) > 0 then
+            t.Add(Format(Tr('［附带 %d 张图片］', '[%d image(s) attached]'), [Length(msgs[i].Images)]));
+          t.Add('');
+        end;
+        FText.Lines.Assign(t);
+        FInfo.Caption := Format(Tr('session %s    消息数 %d    %.1f KB',
+          'session %s    %d messages    %.1f KB'),
+          [id, n, FileSizeU(path) / 1024]);
+      finally
+        t.Free;
+      end;
+    end;
+    FText.SelStart := 0;
+    FText.SelLength := 0;
+  finally
+    FText.Lines.EndUpdate;
+  end;
+end;
+
+procedure TSessionHistoryForm.OnSel(Sender: TObject);
+begin
+  FillText;
+end;
+
+procedure TSessionHistoryForm.OnPageChange(Sender: TObject);
+begin
+  if (FPages.ActivePageIndex = 1) and (Trim(FMemText.Lines.Text) = '') then
+    FillGlobal;
+end;
+
+procedure TSessionHistoryForm.OnRefresh(Sender: TObject);
+begin
+  LoadList;
+  FillGlobal;
+end;
+
+procedure TSessionHistoryForm.OnOpenDir(Sender: TObject);
+begin
+  OpenFolderWin(PathJoin(FRoot, 'sessions'));
+end;
+
+procedure TSessionHistoryForm.OnOpenSessionDir(Sender: TObject);
+var
+  k: Integer;
+begin
+  k := FList.ItemIndex;
+  if (k < 0) or (k >= FIds.Count) then
+    Exit;
+  OpenFolderWin(PathJoin(PathJoin(FRoot, 'sessions'), FIds[k]));
+end;
+
+procedure TSessionHistoryForm.OnCopy(Sender: TObject);
+begin
+  if FText.SelLength > 0 then
+    Clipboard.AsText := FText.SelText
+  else
+    Clipboard.AsText := FText.Lines.Text;
+  FInfo.Caption := Tr('已复制到剪贴板', 'Copied to clipboard');
+end;
+
+procedure TSessionHistoryForm.OnExport(Sender: TObject);
+var
+  dlg: TSaveDialog;
+  k: Integer;
+begin
+  k := FList.ItemIndex;
+  if (k < 0) or (k >= FIds.Count) then
+    Exit;
+  dlg := TSaveDialog.Create(nil);
+  try
+    dlg.Title := Tr('导出会话为文本', 'Export conversation as text');
+    dlg.Filter := Tr('文本文件|*.txt|所有文件|*.*', 'Text files|*.txt|All files|*.*');
+    if FRaw then
+      dlg.FileName := FIds[k] + '.jsonl'
+    else
+      dlg.FileName := FIds[k] + '.txt';
+    dlg.Options := dlg.Options + [ofOverwritePrompt];
+    if dlg.Execute then
+    begin
+      if WriteFileText(dlg.FileName, FText.Lines.Text) then
+        FInfo.Caption := Tr('已导出：', 'Exported: ') + dlg.FileName
+      else
+        FInfo.Caption := Tr('导出失败：', 'Export failed: ') + dlg.FileName;
+    end;
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TSessionHistoryForm.OnFind(Sender: TObject);
+var
+  needle, hay: string;
+  p: Integer;
+begin
+  needle := LowerCase(Trim(FSearch.Text));
+  if needle = '' then
+    Exit;
+  hay := LowerCase(FText.Lines.Text);
+  p := Pos(needle, hay);
+  if p = 0 then
+  begin
+    FInfo.Caption := Tr('没找到：', 'Not found: ') + Trim(FSearch.Text);
+    Exit;
+  end;
+  FText.SelStart := p - 1;
+  FText.SelLength := Length(needle);
+  FText.SetFocus;
+  FInfo.Caption := Format(Tr('已定位到第 %d 个字符', 'Found at char %d'), [p]);
+end;
+
+procedure TSessionHistoryForm.OnClear(Sender: TObject);
+begin
+  FSearch.Text := '';
+  FText.SelStart := 0;
+  FText.SelLength := 0;
+  FInfo.Caption := '';
+end;
+
+procedure TSessionHistoryForm.OnShowSys(Sender: TObject);
+begin
+  if not FRaw then
+    FillText;
+end;
+
+procedure TSessionHistoryForm.OnMode(Sender: TObject);
+begin
+  FRaw := FRbRaw.Checked;
+  FShowSys.Enabled := not FRaw;
+  FillText;
+end;
+
+{ 查看摘要：读 <该会话的工作目录>\.wzxp\memo\<会话 id>.jsonl，渲染到正文区 }
+{ 「查看摘要 / 查看完整内容」是一个开关：正文区在摘要与完整对话之间来回切，
+  按钮文字跟着变 —— 只切换一次、回不去的话，用户会以为它坏了。 }
+procedure TSessionHistoryForm.OnSummary(Sender: TObject);
+var
+  k, cnt: Integer;
+  id, sjson, wd, mp, ln: string;
+  d, it: TJSONData;
+  t: TStringList;
+  o: TJSONObject;
+begin
+  k := FList.ItemIndex;
+  if (k < 0) or (k >= FIds.Count) then
+    Exit;
+  if FShowSummary then
+  begin
+    // 第二次点：回到完整内容
+    FShowSummary := False;
+    FBtnSummary.Caption := Tr('查看摘要', 'Summary');
+    FillText;
+    Exit;
+  end;
+
+  id := FIds[k];
+  sjson := PathJoin(PathJoin(PathJoin(FRoot, 'sessions'), id), 'session.json');
+  wd := '';
+  if FileExistsU(sjson) then
+    try
+      d := GetJSON(ReadFileText(sjson));
+      try
+        if d.JSONType = jtObject then
+          wd := TJSONObject(d).Get('workdir', '');
+      finally
+        d.Free;
+      end;
+    except
+      wd := '';
+    end;
+  if wd = '' then
+  begin
+    { 正文区必须跟着变：以前只改进度行那行小灰字，用户会以为按钮没反应 }
+    FText.Lines.Text := Tr('读不到该会话的工作目录，所以找不到它的摘要。',
+      'Cannot read this conversation workspace, so its notes cannot be found.') + #10#10 +
+      Tr('会话配置：', 'Session config: ') + sjson;
+    FShowSummary := True;
+    FBtnSummary.Caption := Tr('查看完整内容', 'Full content');
+    FInfo.Caption := Tr('没有找到摘要', 'No notes found');
+    Exit;
+  end;
+  mp := PathJoin(PathJoin(PathJoin(wd, '.wzxp'), 'memo'), id + '.jsonl');
+  if not FileExistsU(mp) then
+  begin
+    FText.Lines.Text := Tr('这个会话还没有摘要文件。', 'No notes file for this conversation yet.') + #10#10 +
+      Tr('摘要文件位置：', 'Expected notes file: ') + mp;
+    FShowSummary := True;
+    FBtnSummary.Caption := Tr('查看完整内容', 'Full content');
+    FInfo.Caption := Tr('没有找到摘要', 'No notes found');
+    Exit;
+  end;
+
+  t := TStringList.Create;
+  try
+    t.Add(Tr('会话摘要：', 'Notes: ') + id);
+    t.Add(Tr('文件：', 'File: ') + mp);
+    t.Add('');
+    cnt := 0;
+    for ln in ReadFileText(mp).Split([#10]) do
+    begin
+      if Trim(ln) = '' then
+        Continue;
+      try
+        it := GetJSON(ln);
+      except
+        Continue;
+      end;
+      try
+        if it.JSONType = jtObject then
+        begin
+          o := TJSONObject(it);
+          Inc(cnt);
+          t.Add('• [' + o.Get('date', '') + '] ' + o.Get('memory', ''));
+        end;
+      finally
+        it.Free;
+      end;
+    end;
+    if cnt = 0 then
+      t.Add(Tr('（这个会话还没有摘要）', '(no notes yet)'));
+    FText.Lines.Assign(t);
+    FText.SelStart := 0;
+    FRaw := False;
+    FRbRead.Checked := True;
+    FShowSys.Enabled := True;
+    FShowSummary := True;
+    FBtnSummary.Caption := Tr('查看完整内容', 'Full content');
+    FInfo.Caption := Format(Tr('摘要 %d 条（再点一次按钮回到完整内容）',
+      '%d notes (click again for full content)'), [cnt]);
+  finally
+    t.Free;
+  end;
+end;
+
+procedure ShowSessionHistory(const root: string);
+var
+  f: TSessionHistoryForm;
+begin
+  f := TSessionHistoryForm.CreateDlg(root);
+  try
+    f.ShowModal;
+  finally
+    f.Free;
+  end;
+end;
+
+procedure THubDialog.OnOpenHistory(Sender: TObject);
+begin
+  ShowSessionHistory(FHub.Mem.Root);
+end;
 
 
 end.

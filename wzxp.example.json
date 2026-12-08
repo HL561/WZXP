@@ -89,5 +89,12 @@
   "guard_enabled": false,
   "guard_no_budget": true,
   "guard_no_repeat": false,
-  "guard_no_stale": false
+  "guard_no_stale": false,
+  "image": {
+    "enabled": false,
+    "max_kb": 300,
+    "vision": "auto",
+    "show_screenshot": false,
+    "show_read_image": false
+  }
 }

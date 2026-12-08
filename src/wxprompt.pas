@@ -61,9 +61,8 @@ begin
     '工具返回错误时，读错误信息并自行修正后重试；同一思路连续失败两次就换方案或直接告诉用户。' +
     '回答用简体中文，简洁直接。' + #10#10 +
 
-    '关于单次工具输出上限：每条命令或工具返回的输出最多保留 30000 个字符，超出的部分会被程序自动截断，你看不到被截掉的内容。' +
-    '因此查询时尽量缩小范围：列目录只列目标目录、搜索加精确条件、读文件分段读，让关键结果落在前 30000 字符内；' +
-    '确实需要大文件的全部内容时分批读取，不要指望一次调用拿到全部。' + #10#10 +
+    '关于输出上限：单次工具输出最多 30000 字符，超出会被截断。查询尽量缩小范围、分段读取。' + #10 +
+    '关于工具限时：单次工具调用默认 90 秒超时，超时即中止。长任务拆成多步做。' + #10#10 +
 
     '关于技能（技能名以 [SKILLS SECTION] 为准）：只有当用户请求确实需要某个技能时，才调用 use_skill(name) ' +
     '取得该技能的完整步骤，然后严格照着执行；不要凭描述臆测步骤。技能若声明依赖某个命令行工具而当前系统没有，' +
@@ -81,7 +80,11 @@ begin
     '关于工具调用分寸：同一件事已经拿到结果就不要再调一次；确实需要重复执行时，先想清楚上一次的结果哪里不够。' +
     '程序对重复调用有拦截（除非用户关掉了限制），被拦下时不要换个写法绕过去，直接用已有结果作答。' + #10 +
     '关于 MCP：工具名形如 mcp__<server>__<tool> 的工具来自外部 MCP 服务器，参数结构以工具定义里的 schema 为准；' +
-    '服务器连接失败时不要假装能调用它的工具，直接把失败原因告诉用户。';
+    '服务器连接失败时不要假装能调用它的工具，直接把失败原因告诉用户。' + #10 +
+    '关于让用户做选择：需要用户在几个方案里挑一个（而不是要一段自由回答）时，把候选写进回复的最后一行，' +
+    '格式为 [[choices: 选项一 | 选项二 | 选项三]]（最多 6 个，每个不超过 20 字，用竖线分隔）。' +
+    '程序会把这一行渲染成按钮，用户点一下就等于发了这句话；正文里不要再重复列出这些选项，也不要编号。' +
+    '只有确实需要用户拍板时才用，普通的追问、确认不要用这个格式。';
 end;
 
 function DefaultSystemPromptEn: string;
@@ -120,12 +123,10 @@ begin
     'approach, switch approach or tell the user. Always reply in English, ' +
     'concisely and directly.' + #10#10 +
 
-    'About the single tool-output limit: the output of each command or tool call is kept to ' +
-    'at most 30000 characters; anything beyond that is cut off by the app and you will not ' +
-    'see it. So narrow your queries: list only the target folder, add precise filters to ' +
-    'searches, read files in chunks, and keep the key results within the first 30000 ' +
-    'characters; when you really need a whole large file, read it in batches instead of ' +
-    'expecting one call to return everything.' + #10#10 +
+    'Tool output is capped at 30000 characters per call; anything beyond is cut off. ' +
+    'Narrow queries and read in chunks.' + #10 +
+    'Tool calls time out after 90 seconds by default and are aborted. ' +
+    'Split long jobs into several steps.' + #10#10 +
 
     'About skills (see [SKILLS SECTION] for the names): only when a request really needs a ' +
     'skill, call use_skill(name) to get its full steps and then follow them exactly; never ' +
@@ -153,7 +154,13 @@ begin
     'what you already have instead of rephrasing the call to get around it.' + #10 +
     'About MCP: tools named mcp__<server>__<tool> come from external MCP servers; follow the ' +
     'schema in their tool definition. If a server cannot be reached, never pretend you called ' +
-    'its tools — tell the user why it failed.';
+    'its tools — tell the user why it failed.' + #10 +
+    'About asking the user to choose: when the user needs to pick one of several options (rather ' +
+    'than answer freely), put the candidates on the last line of your reply as ' +
+    '[[choices: first option | second option | third option]] (at most 6, each under 20 words, ' +
+    'separated by vertical bars). The app renders that line as buttons; clicking one is the same ' +
+    'as sending that text. Do not list the options again in the body and do not number them. Use ' +
+    'it only when a real decision is needed, not for ordinary follow-up questions.';
 end;
 
 function DefaultPromptForLang: string;

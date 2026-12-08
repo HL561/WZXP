@@ -921,7 +921,7 @@ begin
         w.Add('type', 'function');
         fn := TJSONObject.Create;
         fn.Add('name', m.ToolCalls[j].Name);
-        fn.Add('arguments', m.ToolCalls[j].Arguments);
+        fn.Add('arguments', SafeArgsJSON(m.ToolCalls[j].Arguments));
         w.Add('function', fn);
         tcs.Add(w);
       end;

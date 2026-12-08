@@ -413,6 +413,9 @@ begin
     能力先按模型名猜，设置页拉到 /models 之后再按接口自报的覆盖。 }
   ApplyVisionConfig(OptBoolOf(FCfg.ImageEnabled, False), FCfg.ImageMaxKB,
     VisionModeOf(FCfg.ImageVision));
+  { 工具图片要不要摆进对话区：默认都不摆，只影响界面 }
+  ApplyToolImageDisplay(OptBoolOf(FCfg.ImageShowShot, False),
+    OptBoolOf(FCfg.ImageShowRead, False));
   VisionModelFlag := ModelVisionFromName(FModel);
 
   // ---- 推理强度 / 开关：设置页可改，这里把上次的值透传给 Provider ----

@@ -31,6 +31,10 @@ type
       真正发给接口的 base64 由 wxvision 按当前上限现场压缩并缓存，
       换模型 / 改上限之后重新压一次就是对的，旧会话也不会留着过期的尺寸。 }
     Images: TStrArr;
+    { show_image 的产物：只画在对话区，**不发给模型**。
+      跟 Images 分开是因为 Images 会被 wxprovider 拼成 image_url 发出去，
+      而这个字段只落盘（messages.jsonl 的 shown_images），重开会话照样能看到缩略图。 }
+    ShownImages: TStrArr;
   end;
 
   TMessageArr = array of TMessage;
@@ -74,6 +78,8 @@ function IsEmptyMsg(const M: TMessage): Boolean;
 { 给消息挂一张图。同一条消息重复挂同一个路径只算一张 —— 模型会按「客户端
   第几张图」来解释「看图」「第一张」，重复送同一张只会白烧 token。 }
 procedure AttachImage(var M: TMessage; const path: string);
+{ 同 AttachImage，但挂在「只给用户看」那一栏：不会发给模型 }
+procedure AttachShownImage(var M: TMessage; const path: string);
 { 「这条消息带了几张图」的文字后缀，给界面和 History 回放用 }
 function MessageImageNote(const M: TMessage): string;
 
@@ -120,6 +126,7 @@ begin
   Result.ToolCallID := '';
   Result.Name := '';
   Result.Images := nil;
+  Result.ShownImages := nil;
 end;
 
 procedure AttachImage(var M: TMessage; const path: string);
@@ -134,6 +141,20 @@ begin
   n := Length(M.Images);
   SetLength(M.Images, n + 1);
   M.Images[n] := path;
+end;
+
+procedure AttachShownImage(var M: TMessage; const path: string);
+var
+  i, n: Integer;
+begin
+  if Trim(path) = '' then
+    Exit;
+  for i := 0 to High(M.ShownImages) do
+    if SameText(M.ShownImages[i], path) then
+      Exit;
+  n := Length(M.ShownImages);
+  SetLength(M.ShownImages, n + 1);
+  M.ShownImages[n] := path;
 end;
 
 function MessageImageNote(const M: TMessage): string;
@@ -294,6 +315,14 @@ begin
       arr.Add(M.Images[i]);
     Result.Add('images', arr);
   end;
+  { 只给用户看的图（show_image）：单独一个键，不参与请求序列化 }
+  if Length(M.ShownImages) > 0 then
+  begin
+    arr := TJSONArray.Create;
+    for i := 0 to High(M.ShownImages) do
+      arr.Add(M.ShownImages[i]);
+    Result.Add('shown_images', arr);
+  end;
   if M.ToolCallID <> '' then
     Result.Add('tool_call_id', M.ToolCallID);
   if M.Name <> '' then
@@ -320,6 +349,14 @@ begin
     for i := 0 to arr.Count - 1 do
       if arr.Items[i].JSONType = jtString then
         AttachImage(Result, arr.Items[i].AsString);
+  end;
+  ct := O.Find('shown_images');
+  if (ct <> nil) and (ct.JSONType = jtArray) then
+  begin
+    arr := TJSONArray(ct);
+    for i := 0 to arr.Count - 1 do
+      if arr.Items[i].JSONType = jtString then
+        AttachShownImage(Result, arr.Items[i].AsString);
   end;
   ct := O.Find('tool_calls');
   if (ct <> nil) and (ct.JSONType = jtArray) then

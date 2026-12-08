@@ -12,12 +12,12 @@ interface
 uses
   SysUtils, Classes, SyncObjs, fpjson, wxutil, wxtypes, wxjson, wxconfig,
   wxguard, wxcontext, wxprovider, wxtools, wxmemory, wxmemo, wxskills,
-  wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxi18n, wxvision;
+  wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxi18n, wxvision, wxbrowser;
 
 const
   memoBaseSubdir = '.wzxp/memo';
   memoLegacySubdir = '.wzx/memo';   // 改名前的老目录，只在读取时回落
-  versionText = '0.52';
+  versionText = '0.6';
 
 type
   { 一个会话槽：自己的工具注册表、工作目录、摘要记忆、Agent }
@@ -349,6 +349,8 @@ type
     function IsReadOnly: Boolean;
     { 侧栏显示状态：纯界面偏好，但要跨会话记住，所以走 Hub 落盘 }
     procedure SetSidebarVisible(b: Boolean);
+    { 浏览器 exe 路径（空 = 自动探测），落盘并通知 wxbrowser }
+    procedure SetBrowserExe(const p: string);
     { 关窗缩托盘开关（设置页保存后从 Hub 读） }
     function IsKeepInTray: Boolean;
 
@@ -620,6 +622,8 @@ begin
   { 折叠方式/比例不做归一：空串 / 0 本来就是「没设过」，wxcontext 的
     FoldModeOf / SanitizeFoldPct 会把它们解释成 local + 50%。
     原样留着，老配置文件才不会因为打开一次就多出两行。 }
+  { 浏览器路径：配置里有值就让 wxbrowser 用它（文件不在会自动退回探测） }
+  wxbrowser.SetBrowserOverride(cfg.BrowserExe);
   FStarted := Now;
   FSeq := 0;
   FPurposes := DefaultPurposes;
@@ -972,6 +976,7 @@ begin
   Result.Archived := s.Archived;
   if s.Agent <> nil then
   begin
+    Result.AutoTitle := s.Agent.TitleText;
     u := s.Agent.UsageSnapshot;
     Result.Tokens := u.TotalTokens;
     Result.TokensIn := u.PromptTokens;
@@ -1308,6 +1313,9 @@ begin
       // 改名与归档也要恢复，否则重启后侧栏又变回自动标题、归档项全冒出来
       s.Archived := snaps[i].Meta.Archived;
       s.TitleOverride := snaps[i].Meta.Title;
+      { 先塞自动标题再灌消息：否则 Restore 扫消息时会把标题算成
+        折叠之后的第一条提问（上下文折叠过的会话尤其明显） }
+      s.Agent.SeedTitle(snaps[i].Meta.AutoTitle);
       s.Agent.Restore(snaps[i].Messages);
       // 累计用量与缓存命中都要恢复，否则重启后侧栏变 0 tok / 「接口未提供」
       u := EmptyUsage;
@@ -1352,6 +1360,20 @@ begin
     ApplyReadOnlyLocked(b);
     FCfg.ReadOnly := NewOptBool(b);
     ro := b;
+    PersistLocked;
+  finally
+    FMu.Leave;
+  end;
+end;
+
+{ 保存「浏览器 exe 路径」：空串 = 回到自动探测。同时通知 wxbrowser，
+  本次进程内下一次启动浏览器就按新路径找（已经在跑的会话不受影响） }
+procedure THub.SetBrowserExe(const p: string);
+begin
+  FMu.Enter;
+  try
+    FCfg.BrowserExe := TrimU(p);
+    wxbrowser.SetBrowserOverride(FCfg.BrowserExe);
     PersistLocked;
   finally
     FMu.Leave;
@@ -2213,6 +2235,8 @@ begin
       FCfg.ImageVision := VisionModeKey(VisionModeOf(u.ImageVision));
     ApplyVisionConfig(OptBoolOf(FCfg.ImageEnabled, False), FCfg.ImageMaxKB,
       VisionModeOf(FCfg.ImageVision));
+    ApplyToolImageDisplay(OptBoolOf(FCfg.ImageShowShot, False),
+      OptBoolOf(FCfg.ImageShowRead, False));
 
     if u.MCPEnabled.Set_ and (FMCP <> nil) then
     begin

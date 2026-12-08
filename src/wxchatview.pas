@@ -23,6 +23,8 @@ uses
     TBitmap 等），FPC 以「uses 里靠后的单元」为准，所以让它先被后面这些覆盖 }
   Windows, SysUtils, Classes, Graphics, Controls, Forms, StdCtrls, Menus, Clipbrd,
   LCLType, LCLIntf, Types, wxutil, wxtheme, wxdraw, wxi18n;
+  { JPEG / PNG 的图形类由 LCL 的 Graphics 自己注册（TJPEGImage / TPortableNetworkGraphic），
+    不用额外单元；缩略图解不出来时先怀疑「文件还没写完」而不是格式不支持。 }
 
 type
   { 文本选区位置：块 → 分段 → 行 → 行内字符偏移。
@@ -34,7 +36,11 @@ type
     CharOff: Integer;
   end;
 
-  TBlockKind = (bkUser, bkBot, bkTool, bkReason, bkNotice, bkErr, bkFold, bkDivider, bkSys);
+  TBlockKind = (bkUser, bkBot, bkTool, bkReason, bkNotice, bkErr, bkFold, bkDivider, bkSys,
+    { 0.53：用户消息附带的图片缩略图、以及模型让人做选择时的选项按钮 ——
+      都做成独立块，不去改气泡内部的排版（那条路要重算 LayOutFrom 的高度模型，
+      代价远大于收益） }
+    bkImages, bkChoices);
 
   TSegKind = (skText, skCode);
 
@@ -46,16 +52,18 @@ type
     H: Integer;
   end;
   TSegArr = array of TSeg;
+  TChoiceRects = array of TRect;
 
   { 回放历史用：与 wxagent.TChatItem 对齐，但这里不依赖 agent 单元 }
   THistItem = record
     Role: string;
     Text: string;
     Fold: Boolean;
-    { 这条消息附了几张图。只用来在气泡末尾补一句「［附带 N 张图片］」——
-      气泡里不画缩略图：聊天区的排版是纯文本流，插图片要把整个
-      LayOutFrom 的高度估算改成「按块类型分别算」，代价远大于收益。 }
+    { 这条消息附了几张图。0.53 起把路径也带出来：气泡上面单独摆一块缩略图
+      （bkImages），不去动气泡内部的排版 —— 聊天区的正文是纯文本流，
+      想在图里插图片就得把 LayOutFrom 的高度模型按块类型重写，不划算。 }
     ImageCount: Integer;
+    Images: TStrArr;
   end;
   THistArr = array of THistItem;
 
@@ -72,6 +80,15 @@ type
     Collapsed: Boolean;
     // 长正文折叠：内容高度超过 cBotFoldH 就先只显示开头一段，
     // 底部给一条「展开全文」，点开才铺满（免得一条长回答滚半页还没到底）
+    // 0.53：图片缩略图（bkImages）/ 选项按钮（bkChoices）用的字段
+    Images: TStrArr;          // 缩略图路径，画的时候按序排
+    { 图片块靠哪边：用户自己发的图跟自己的气泡一起靠右；
+      工具给的截图/读图跟工具卡片一起靠左 }
+    ImgRight: Boolean;
+    ThumbCols: Integer;       // 这一块每排放几张（排版时算好，绘制照用）
+    Choices: TStrArr;         // 选项文字
+    ChoiceRects: TChoiceRects; // 排版算好的按钮矩形（块内坐标）
+    ChoicePicked: Integer;    // -1 = 还没选；>=0 是选中的下标
     Folded: Boolean;     // 内容超长、可以折叠
     Expanded: Boolean;   // 用户（或流式追加）要求铺开
     ClipH: Integer;      // 当前可见的正文高度（折叠时截断值 / 展开时封顶值）
@@ -97,6 +114,8 @@ type
   end;
 
   TWxStrProc = procedure(const s: string) of object;
+  { 点了某个选项：bi 是选项块下标，text 是选项原文 }
+  TWxChoiceProc = procedure(bi: Integer; const text: string) of object;
 
   TChatView = class(TCustomControl)
   private
@@ -108,6 +127,12 @@ type
     FPills: array of TRect;
     FPillText: array of string;
     FOnPickExample: TWxStrProc;
+    FOnChoice: TWxChoiceProc;   // 用户点了某个选项
+    FOnChoiceOther: TNotifyEvent; // 用户点了「其他（自己输入）」
+    FThumbs: TStringList;       // 缩略图缓存：路径 → TBitmap（最多 24 张）
+    { 解码失败的下次重试时间（路径 → tick）。截图刚落地那一瞬间可能还没写完，
+      失败一次就永远「无法解码」—— 不缓存失败，隔一秒再试 }
+    FThumbRetry: TStringList;
     FOnAskDetail: TNotifyEvent;
     FLastBot: Integer;
     FNeedNewBot: Boolean;
@@ -178,6 +203,19 @@ type
     function CharAtX(const L: TLayout; li, px: Integer): Integer;
     procedure DrawSegSel(b: TChatBlock; bi, seg, ox, oy: Integer);
     function TextInSel: string;
+    { 0.53：缩略图与选项 }
+    function LoadThumb(const path: string): Graphics.TBitmap;
+    procedure MeasureImages(b: TChatBlock; availW: Integer);
+    procedure MeasureChoices(b: TChatBlock; availW: Integer);
+    procedure DrawImages(b: TChatBlock);
+    procedure DrawChoices(b: TChatBlock; bi: Integer);
+    procedure DrawThumb(const path: string; r: TRect);
+    { 第 i 张缩略图的矩形：每一排各自靠右，短的那一排不会在右边留个洞 }
+    function ThumbRect(b: TChatBlock; i: Integer): TRect;
+    procedure PickChoice(bi, idx: Integer);
+    function ChoiceAt(b: TChatBlock; X, Y: Integer): Integer;
+    procedure OpenThumbAt(b: TChatBlock; X, Y: Integer);
+    procedure OpenThumbFile(const path: string);
     function BlockText(b: TChatBlock): string;
 
     function GetBlock(i: Integer): TChatBlock;
@@ -269,6 +307,20 @@ type
     procedure AddDivider(const t: string);
     procedure AddSys(const t: string);
     procedure RenderHistory(const items: THistArr);
+    { 改一块已有的文字（插话从「排队中」变成正式消息时用）：重排这一块及其后 }
+    procedure SetBlockText(bi: Integer; const t: string);
+    { 0.53：一条用户消息附带的图片，单独摆一块缩略图（在气泡上面） }
+    { right: 用户自己发的图靠右；工具产物走默认（靠左） }
+    function AddImages(const paths: TStrArr; right: Boolean = False): Integer;
+    { 0.53：模型让人做选择时的选项按钮。返回块下标 }
+    function AddChoices(const items: TStrArr): Integer;
+    { 还有没有「摆着没选」的选项：主窗体据此把输入框藏起来 }
+    function HasPendingChoice: Boolean;
+    { 把模型输出里的 [[choices: A | B]] 抠出来：clean 是不含标记的正文。
+      没有标记返回 False，clean = 原文 }
+    function ExtractChoices(const t: string; out items: TStrArr; out clean: string): Boolean;
+    { 历史消息里可能还留着当年的图片路径行（0.53 之前是写进正文的），画之前剥掉 }
+    function StripImageLines(const t: string): string;
     procedure SetDetail(b: Boolean);
     procedure EndTurn;
     { 换字体 / 字号后整段对话要重新量字折行：宽度没变，但每行能放的字变了。
@@ -294,12 +346,28 @@ type
     property ScrollTop: Integer read FTop write SetTop;
     property OnPickExample: TWxStrProc read FOnPickExample write FOnPickExample;
     property OnAskDetail: TNotifyEvent read FOnAskDetail write FOnAskDetail;
+    property OnChoice: TWxChoiceProc read FOnChoice write FOnChoice;
+    property OnChoiceOther: TNotifyEvent read FOnChoiceOther write FOnChoiceOther;
     { 遮蔽 TCustomControl.Canvas：本单元里所有绘制都落到后台缓冲上，
       Paint 最后把缓冲整块贴到窗口。这样滚动时才有机会「只重画一条」 }
     property Canvas: TCanvas read GetDrawCanvas;
   end;
 
+{ 工具给图时自动补的那句说明（agent 写进历史的那条 user 消息）：
+  是系统注记，不是用户说的话。两种语言都要认 —— 历史里存的是生成时那句。 }
+function IsToolImageNote(const t: string): Boolean;
+{ 「［附带 N 张图片］」也是注记 }
+function IsImageCountNote(const t: string): Boolean;
+{ 两类注记合并判断（渲染时用它决定走气泡还是走左对齐灰字） }
+function IsSystemCaption(const t: string): Boolean;
+
 implementation
+
+{ 点缩略图时用系统默认看图程序打开原图。wxchatview 不依赖 wxwintools，
+  这里自己声明一次，跟 wxwintools.OpenUrlWin 是同一个 API。 }
+function ShellExecuteW(hWnd: THandle; lpOperation, lpFile, lpParameters,
+  lpDirectory: PWideChar; nShowCmd: Integer): THandle; stdcall;
+  external 'shell32' name 'ShellExecuteW';
 
 const
   cPadX = 24;          // 对话区左右留白（网页是 24px）
@@ -319,6 +387,19 @@ const
   { 助手气泡的正文超过这个高度就先折叠：约 25 行，一屏能装下，
     再长就变成「滚动一整页还看不到结尾」 }
   cBotFoldH = 470;
+  { 缩略图：一排最多三张，按 4:3 的框等比缩放居中；点击用系统看图程序打开原图 }
+  cThumbW = 96;
+  cThumbH = 72;
+  cThumbGap = 8;
+  { 一排放几张：不再写死 3 张 —— 窗口拉宽后右边明明还有地方，却硬换行很浪费。
+    实际列数按可用宽度算（见 MeasureImages），这里只是上限。 }
+  cThumbMaxCols = 6;
+  { 选项：竖排列表，每行一个单选框，最后固定加一行「其他（自己输入）」
+    —— 横向按钮一排排挤在一起时，选项多就看不清哪个是哪个了 }
+  cChoiceRowH = 34;
+  cChoiceRowGap = 2;
+  cChoiceDotX = 14;      // 圆点圆心距行左边
+  cChoiceTextX = 32;     // 文字左边距
   cFoldBarH = 26;      // 底部「展开全文 / 收起」那一条的高度
   { 展开后的单个气泡最高到这里：最多占满一屏（再高就内部滚动），
     矮窗口下也不低于「折叠态 + 80」，免得出现「点展开反而更矮」 }
@@ -362,6 +443,8 @@ begin
   FDirtyBot := 0;
   FDirtyBand := False;
   FBlocks := TList.Create;
+  FThumbs := TStringList.Create;   // 缩略图缓存（路径 → 位图）
+  FThumbRetry := TStringList.Create;
   FLastW := 0;
   FDetail := False;
   FFollow := True;
@@ -391,9 +474,25 @@ begin
 end;
 
 destructor TChatView.Destroy;
+var
+  i: Integer;
 begin
   Clear;
   FBlocks.Free;
+  { TStringList 不释放 Objects：缓存里是缩略图位图，得自己放 }
+  if FThumbs <> nil then
+  begin
+    i := 0;
+    while i < FThumbs.Count do
+    begin
+      if FThumbs.Objects[i] <> nil then
+        TObject(FThumbs.Objects[i]).Free;
+      Inc(i);
+    end;
+    FThumbs.Free;
+    if FThumbRetry <> nil then
+      FThumbRetry.Free;
+  end;
   FMeas.Free;
   FBack.Free;
   inherited Destroy;
@@ -518,13 +617,27 @@ end;
 
 { ---------------------------------------------------------------- 追加内容 }
 
+procedure TChatView.SetBlockText(bi: Integer; const t: string);
+var
+  b: TChatBlock;
+begin
+  if (bi < 0) or (bi >= FBlocks.Count) then
+    Exit;
+  b := GetBlock(bi);
+  if b.Text = t then
+    Exit;
+  b.Text := t;
+  b.H := -1;          // 高度作废，下面重排
+  LayOutFrom(bi, 0);
+end;
+
 function TChatView.AddUser(const t: string): Integer;
 var
   b: TChatBlock;
 begin
   b := TChatBlock.Create;
   b.Kind := bkUser;
-  b.Text := t;
+  b.Text := StripImageLines(t);
   Result := FBlocks.Add(b);
   FNeedNewBot := True;
   FLastBot := -1;
@@ -761,9 +874,29 @@ var
   i: Integer;
   b: TChatBlock;
   didFold, atBottom: Boolean;
+  picks: TStrArr;
+  clean: string;
 begin
   FNeedNewBot := True;
   FLastBot := -1;
+  { 模型把选项写在末尾（[[choices: A | B]]）：把标记从正文里拿掉、另起一块按钮。
+    放在回合结束做而不是流式里做 —— 流式中途标记可能只写了一半，切早了会闪。 }
+  for i := FBlocks.Count - 1 downto 0 do
+  begin
+    b := GetBlock(i);
+    if b.Kind = bkBot then
+    begin
+      if ExtractChoices(b.Text, picks, clean) then
+      begin
+        b.Text := clean;
+        b.H := -1;
+        AddChoices(picks);
+      end;
+      Break;
+    end;
+    if b.Kind in [bkUser, bkImages] then
+      Break;
+  end;
   { 刚答完的这一段如果很长，就收回折叠条。Expanded=True 的助手气泡只可能是
     这一轮流式写出来的（历史回放和切换会话的块默认都是收起的） }
   atBottom := FTop >= FContentH - ClientHeight - 40;
@@ -921,6 +1054,8 @@ procedure TChatView.RenderHistory(const items: THistArr);
 var
   i: Integer;
   b: TChatBlock;
+  picks: TStrArr;
+  clean: string;
 begin
   Clear;
   for i := 0 to High(items) do
@@ -940,20 +1075,57 @@ begin
     end
     else if items[i].Role = 'user' then
     begin
+      { 0.53：这条消息带图就先摆一块缩略图，气泡跟在下面 }
+      if Length(items[i].Images) > 0 then
+      begin
+        b := TChatBlock.Create;
+        b.Kind := bkImages;
+        b.Images := items[i].Images;
+        { 工具图的注记带的那几张仍旧靠左；用户自己发的图靠右 }
+        b.ImgRight := not IsToolImageNote(items[i].Text);
+        FBlocks.Add(b);
+      end;
+      if IsSystemCaption(items[i].Text) then
+      begin
+        { 工具图后面的那句说明：左对齐灰字，不做成用户气泡 }
+        b := TChatBlock.Create;
+        b.Kind := bkNotice;
+        b.Text := Trim(items[i].Text);
+        FBlocks.Add(b);
+        Continue;
+      end;
       b := TChatBlock.Create;
       b.Kind := bkUser;
-      b.Text := items[i].Text;
-      if items[i].ImageCount > 0 then
+      b.Text := StripImageLines(items[i].Text);
+      { 有缩略图就不必再写「附带 N 张图片」了；只有老数据（只存了张数、没有路径）才补这句 }
+      if (Length(items[i].Images) = 0) and (items[i].ImageCount > 0) then
         b.Text := b.Text + #10 + Format(Tr('［附带 %d 张图片］', '[%d image(s) attached]'),
           [items[i].ImageCount]);
       FBlocks.Add(b);
     end
     else
     begin
-      b := TChatBlock.Create;
-      b.Kind := bkBot;
-      b.Text := items[i].Text;
-      FBlocks.Add(b);
+      { 助手侧也可能带图（show_image 给用户看的那些）：先摆缩略图；
+        正文为空就到此为止，不要留一个空气泡。这些是工具的产物，靠左 }
+      if Length(items[i].Images) > 0 then
+      begin
+        b := TChatBlock.Create;
+        b.Kind := bkImages;
+        b.Images := items[i].Images;
+        b.ImgRight := False;
+        FBlocks.Add(b);
+      end;
+      if TrimU(items[i].Text) <> '' then
+      begin
+        b := TChatBlock.Create;
+        b.Kind := bkBot;
+        b.Text := items[i].Text;
+        { 历史里的选项已经过期（那是很久以前一轮的候选），只把标记从正文里去掉，
+          不再摆按钮 —— 摆出来用户会以为还能点，点了就往当前会话里插一条旧回答 }
+        if ExtractChoices(b.Text, picks, clean) then
+          b.Text := clean;
+        FBlocks.Add(b);
+      end;
     end;
   end;
   if FBlocks.Count > 0 then
@@ -1409,6 +1581,8 @@ begin
     bkTool: MeasureTool(b, availW);
     bkReason: MeasureReason(b, availW);
     bkFold: MeasureFold(b, availW);
+    bkImages: MeasureImages(b, availW);
+    bkChoices: MeasureChoices(b, availW);
     bkDivider: b.H := 30;
     bkNotice, bkErr, bkSys:
       begin
@@ -1861,6 +2035,549 @@ begin
     b.ScrY := 0;
 end;
 
+{ ---------------------------------------------------------------- 缩略图 / 选项 }
+
+{ 缩略图解码一次就留在缓存里：一条消息可能滚进滚出几十次，
+  每次重绘都去读一遍磁盘、解一遍 PNG，滚动就废了。
+  路径在缓存里但值是 nil，表示「这张图打不开」—— 同样不必再试。 }
+{ 缩略图缓存的是「已经缩放到 96×72 的小位图」，不是原图：
+  画的时候一次 Draw 就完事（6 张约 0.2ms）；直接 StretchDraw 原图虽然也正确，
+  但每帧都要把 1600×1000 的大图缩一次，6 张就要 40ms 以上，滚动会明显发涩。
+  缓存里的小位图已经整格填满底色，贴上去就等于把格子擦干净了。 }
+{ 按字节头挑图形类。TPicture.LoadFromFile 是按**后缀**选解码器的，
+  项目里 JPEG 存成 .png 很常见（工具截图/渲染产物都这样），
+  按后缀就会走 PNG 解码器，结果只能是「无法解码」。 }
+function LoadGraphicByContent(const path: string): TGraphic;
+var
+  fs: TFileStream;
+  b: array[0..7] of Byte;
+  n: Integer;
+begin
+  Result := nil;
+  try
+    fs := TFileStream.Create(path, fmOpenRead or fmShareDenyWrite);
+  except
+    Exit;
+  end;
+  try
+    n := fs.Read(b, SizeOf(b));
+    fs.Position := 0;
+    if (n >= 2) and (b[0] = $FF) and (b[1] = $D8) then
+      Result := TJpegImage.Create
+    else if (n >= 4) and (b[0] = $89) and (b[1] = $50) and (b[2] = $4E) and (b[3] = $47) then
+      Result := TPortableNetworkGraphic.Create
+    else
+      Result := Graphics.TBitmap.Create;
+    try
+      Result.LoadFromStream(fs);
+    except
+      FreeAndNil(Result);
+    end;
+  finally
+    fs.Free;
+  end;
+end;
+
+function TChatView.LoadThumb(const path: string): Graphics.TBitmap;
+var
+  idx, i, sw, sh, dw, dh, dx, dy: Integer;
+  pic: TPicture;
+  r: TRect;
+begin
+  Result := nil;
+  if path = '' then
+    Exit;
+  idx := FThumbs.IndexOf(path);
+  if idx >= 0 then
+  begin
+    Result := Graphics.TBitmap(FThumbs.Objects[idx]);
+    Exit;                       // 成功过的直接给缓存
+  end;
+  { 失败过：一秒内不再重试（重画频率很高，不节流会一直啃一张坏图），
+    过了一秒允许再试一次 —— 多数是「文件刚落地还没写完」这种情况 }
+  idx := FThumbRetry.IndexOf(path);
+  if (idx >= 0) and (Integer(GetTickCount) - PtrInt(FThumbRetry.Objects[idx]) < 1000) then
+    Exit;
+
+  pic := TPicture.Create;
+  try
+    try
+      pic.Graphic := LoadGraphicByContent(path);   // 同上：按内容判断，不信后缀
+      if pic.Graphic = nil then
+        raise Exception.Create('cannot decode image');
+      sw := pic.Width;
+      sh := pic.Height;
+      if (sw > 0) and (sh > 0) then
+      begin
+        Result := Graphics.TBitmap.Create;
+        Result.PixelFormat := pf24bit;
+        Result.SetSize(cThumbW, cThumbH);
+        Result.Canvas.Brush.Color := clPanel;
+        Result.Canvas.FillRect(0, 0, cThumbW, cThumbH);
+        // 等比缩放到框内再居中：直接 StretchDraw 到整框会把竖图拉扁
+        if sw * cThumbH >= sh * cThumbW then
+        begin
+          dw := cThumbW;
+          dh := sh * cThumbW div sw;
+        end
+        else
+        begin
+          dh := cThumbH;
+          dw := sw * cThumbH div sh;
+        end;
+        if dw < 1 then dw := 1;
+        if dh < 1 then dh := 1;
+        dx := (cThumbW - dw) div 2;
+        dy := (cThumbH - dh) div 2;
+        r := Rect(dx, dy, dx + dw, dy + dh);
+        Result.Canvas.StretchDraw(r, pic.Graphic);
+      end;
+    except
+      FreeAndNil(Result);
+    end;
+  finally
+    pic.Free;
+  end;
+
+  { 只有解码成功才进缓存。失败（图片还没写完、被占用）以前也会 AddObject(path, nil)，
+    于是这一张永久卡在「无法解码」，除非重启 —— 现在失败只记重试时间，隔一秒再试 }
+  if Result <> nil then
+  begin
+    { 超过 24 张就整批丢掉：缩略图都是小的，重解码比维护 LRU 便宜得多 }
+    if FThumbs.Count >= 24 then
+    begin
+      for i := 0 to FThumbs.Count - 1 do
+        if FThumbs.Objects[i] <> nil then
+          TObject(FThumbs.Objects[i]).Free;
+      FThumbs.Clear;
+    end;
+    FThumbs.AddObject(path, Result);
+    idx := FThumbRetry.IndexOf(path);
+    if idx >= 0 then
+      FThumbRetry.Delete(idx);
+  end
+  else
+  begin
+    idx := FThumbRetry.IndexOf(path);
+    if idx >= 0 then
+      FThumbRetry.Objects[idx] := TObject(PtrInt(Integer(GetTickCount)))
+    else
+      FThumbRetry.AddObject(path, TObject(PtrInt(Integer(GetTickCount))));
+  end;
+end;
+
+procedure TChatView.MeasureImages(b: TChatBlock; availW: Integer);
+var
+  n, rows, cols, w: Integer;
+begin
+  n := Length(b.Images);
+  if n = 0 then
+  begin
+    b.H := 0;
+    b.W := 0;
+    b.ThumbCols := 0;
+    Exit;
+  end;
+  { 能并几张就并几张：可用宽度里塞得下几个 96 宽 + 8 间隔的格子。
+    上限 6 张 —— 再多缩略图就变成一条小图标带了，看不清。 }
+  cols := (availW + cThumbGap) div (cThumbW + cThumbGap);
+  if cols > cThumbMaxCols then
+    cols := cThumbMaxCols;
+  if cols > n then
+    cols := n;
+  if cols < 1 then
+    cols := 1;
+  b.ThumbCols := cols;
+
+  rows := (n + cols - 1) div cols;
+  { 宽度按「最满的那一排」算：短排各自靠右，不会在右边留洞 }
+  w := cols * cThumbW + (cols - 1) * cThumbGap;
+  if w > availW then
+    w := availW;
+  b.W := w;
+  b.H := rows * cThumbH + (rows - 1) * cThumbGap + 2;
+end;
+
+procedure TChatView.MeasureChoices(b: TChatBlock; availW: Integer);
+var
+  i, n, y: Integer;
+begin
+  n := Length(b.Choices);
+  if n = 0 then
+  begin
+    b.H := 0;
+    b.W := 0;
+    Exit;
+  end;
+  { 每个选项一行，最后再补一行「其他（自己输入）」—— 单选列表里必须留这个出口，
+    否则模型给的三五个选项都不合适时，用户就被卡在这儿了 }
+  SetLength(b.ChoiceRects, n + 1);
+  y := 0;
+  for i := 0 to n do
+  begin
+    b.ChoiceRects[i] := Rect(0, y, availW, y + cChoiceRowH);
+    Inc(y, cChoiceRowH + cChoiceRowGap);
+  end;
+  b.H := y + 2;
+  b.W := availW;
+end;
+
+procedure TChatView.DrawThumb(const path: string; r: TRect);
+var
+  bmp: Graphics.TBitmap;
+begin
+  { 先擦格子：图片比格子小的时候（留边），不擦就会露出上一帧的旧像素 }
+  FillRound(Canvas, r, 6, clPanel);
+  bmp := LoadThumb(path);
+  if bmp <> nil then
+    Canvas.Draw(r.Left, r.Top, bmp)
+  else
+  begin
+    { 图没了要让用户一眼看出来：告警色底 + 亮色字，文字贴上沿，
+      块被视口边缘切掉一半也还能看见；顺便区分「文件没了」和「解码失败」 }
+    FillRound(Canvas, r, 6, MixColor(clWarn, clBg, 78));
+    SetUiFont(Canvas.Font, 8);
+    Canvas.Font.Color := clWarn;
+    Canvas.Brush.Style := bsClear;
+    if FileExistsU(path) then
+      Canvas.TextOut(r.Left + 6, r.Top + 5, Tr('无法解码', 'cannot decode'))
+    else
+      Canvas.TextOut(r.Left + 6, r.Top + 5, Tr('图片已丢失', 'missing'));
+  end;
+  StrokeRound(Canvas, r, 6, clBorder2);
+end;
+
+function TChatView.ThumbRect(b: TChatBlock; i: Integer): TRect;
+var
+  cols, n, cnt, rowW, x0: Integer;
+begin
+  cols := b.ThumbCols;
+  if cols < 1 then
+    cols := 1;
+  n := Length(b.Images);
+  { 图片块左边跟正文/气泡对齐（cPadX）：贴到 0 会顶在面板边框上，
+    跟下面的注记、上面的气泡都错开一格，看着像没对齐 }
+  cnt := n - (i div cols) * cols;
+  if cnt > cols then
+    cnt := cols;
+  rowW := cnt * cThumbW + (cnt - 1) * cThumbGap;
+  { 用户发的图贴右边（跟自己的气泡对齐），工具给的图贴左边（跟工具卡片对齐） }
+  if b.ImgRight then
+    x0 := ClientWidth - cPadX - rowW
+  else
+    x0 := cPadX;
+  Result := Rect(x0 + (i mod cols) * (cThumbW + cThumbGap),
+    b.Y + (i div cols) * (cThumbH + cThumbGap),
+    x0 + (i mod cols) * (cThumbW + cThumbGap) + cThumbW,
+    b.Y + (i div cols) * (cThumbH + cThumbGap) + cThumbH);
+end;
+
+procedure TChatView.DrawImages(b: TChatBlock);
+var
+  i: Integer;
+begin
+  if (b.H <= 0) or (Length(b.Images) = 0) then
+    Exit;
+  for i := 0 to High(b.Images) do
+    DrawThumb(b.Images[i], ThumbRect(b, i));
+end;
+
+procedure TChatView.OpenThumbFile(const path: string);
+var
+  w: WideString;
+begin
+  if not FileExistsU(path) then
+    Exit;
+  w := path;
+  ShellExecuteW(0, 'open', PWideChar(w), nil, nil, 1);   // SW_SHOWNORMAL
+end;
+
+procedure TChatView.OpenThumbAt(b: TChatBlock; X, Y: Integer);
+var
+  i: Integer;
+begin
+  for i := 0 to High(b.Images) do
+    if PtInRect(ThumbRect(b, i), Point(X, Y)) then
+    begin
+      OpenThumbFile(b.Images[i]);
+      Exit;
+    end;
+end;
+
+procedure TChatView.DrawChoices(b: TChatBlock; bi: Integer);
+var
+  i, n, cx, cy: Integer;
+  r: TRect;
+  label_, rowBg: TColor;
+  picked, dim: Boolean;
+  txt: string;
+begin
+  if b.H <= 0 then
+    Exit;
+  n := Length(b.Choices);
+  picked := b.ChoicePicked <> -1;
+  SetUiFont(Canvas.Font, 9);
+  for i := 0 to n do
+  begin
+    r := b.ChoiceRects[i];
+    OffsetRect(r, cPadX, b.Y);
+    if i < n then
+      txt := b.Choices[i]
+    else
+      txt := Tr('其他…（自己输入）', 'Something else… (type it)');
+
+    dim := picked and ((i >= n) or (i <> b.ChoicePicked));
+    if (i = b.ChoicePicked) or ((i = n) and (b.ChoicePicked = -2)) then
+      rowBg := MixColor(clAccent, clBg, 82)   // 选中的一行淡橙底
+    else
+      rowBg := clBg;
+    if ((i = b.ChoicePicked) or ((i = n) and (b.ChoicePicked = -2))) or
+       (not picked and (i < n)) then
+      FillRound(Canvas, r, 7, rowBg);
+
+    // 单选框：外圈 + 选中时中间一个实心点
+    cx := r.Left + cChoiceDotX;
+    cy := r.Top + cChoiceRowH div 2;
+    if (i = b.ChoicePicked) or ((i = n) and (b.ChoicePicked = -2)) then
+      Canvas.Pen.Color := clAccent
+    else
+      Canvas.Pen.Color := clBorder2;
+    Canvas.Pen.Width := 2;
+    Canvas.Brush.Style := bsClear;
+    Canvas.Ellipse(cx - 7, cy - 7, cx + 7, cy + 7);
+    if (i = b.ChoicePicked) or ((i = n) and (b.ChoicePicked = -2)) then
+    begin
+      Canvas.Brush.Style := bsSolid;
+      Canvas.Brush.Color := clAccent;
+      Canvas.Ellipse(cx - 3, cy - 3, cx + 3, cy + 3);
+    end;
+
+    if dim then
+      label_ := clDim
+    else if (i = b.ChoicePicked) or ((i = n) and (b.ChoicePicked = -2)) then
+      label_ := clAccent
+    else
+      label_ := clText;
+    Canvas.Brush.Style := bsClear;
+    Canvas.Font.Color := label_;
+    Canvas.TextOut(r.Left + cChoiceTextX, cy - Canvas.TextHeight('国Ag') div 2,
+      Ellipsize(Canvas, txt, r.Right - r.Left - cChoiceTextX - 8));
+  end;
+end;
+
+function TChatView.ChoiceAt(b: TChatBlock; X, Y: Integer): Integer;
+var
+  i: Integer;
+  r: TRect;
+begin
+  Result := -1;
+  if b.ChoicePicked <> -1 then
+    Exit;                       // 这一轮已经作答了
+  for i := 0 to High(b.ChoiceRects) do
+  begin
+    r := b.ChoiceRects[i];
+    OffsetRect(r, cPadX, b.Y);
+    if PtInRect(r, Point(X, Y)) then
+      Exit(i);
+  end;
+end;
+
+procedure TChatView.PickChoice(bi, idx: Integer);
+var
+  b: TChatBlock;
+  n: Integer;
+begin
+  if (bi < 0) or (bi >= FBlocks.Count) then
+    Exit;
+  b := GetBlock(bi);
+  if (b.Kind <> bkChoices) or (b.ChoicePicked <> -1) then
+    Exit;
+  n := Length(b.Choices);
+  if (idx < 0) or (idx > n) then
+    Exit;
+  if idx = n then
+  begin
+    { 选了「其他」：不发送任何文字，-2 表示这一轮已经作答，
+      主窗体会把输入框放出来让用户自己写 }
+    b.ChoicePicked := -2;
+    Refresh;
+    if Assigned(FOnChoiceOther) then
+      FOnChoiceOther(Self);
+    Exit;
+  end;
+  b.ChoicePicked := idx;
+  Refresh;
+  if Assigned(FOnChoice) then
+    FOnChoice(bi, b.Choices[idx]);
+end;
+
+function TChatView.AddImages(const paths: TStrArr; right: Boolean): Integer;
+var
+  b: TChatBlock;
+  i: Integer;
+begin
+  Result := -1;
+  if Length(paths) = 0 then
+    Exit;
+  b := TChatBlock.Create;
+  b.Kind := bkImages;
+  b.ImgRight := right;
+  SetLength(b.Images, Length(paths));
+  for i := 0 to High(paths) do
+    b.Images[i] := paths[i];
+  Result := FBlocks.Add(b);
+  FNeedNewBot := True;
+  FLastBot := -1;
+  LayOutFrom(Result, 1);
+end;
+
+function TChatView.AddChoices(const items: TStrArr): Integer;
+var
+  b: TChatBlock;
+  i: Integer;
+begin
+  Result := -1;
+  if Length(items) = 0 then
+    Exit;
+  b := TChatBlock.Create;
+  b.Kind := bkChoices;
+  SetLength(b.Choices, Length(items));
+  for i := 0 to High(items) do
+    b.Choices[i] := items[i];
+  b.ChoicePicked := -1;
+  Result := FBlocks.Add(b);
+  LayOutFrom(Result, 1);
+end;
+
+function TChatView.HasPendingChoice: Boolean;
+var
+  i: Integer;
+  b: TChatBlock;
+begin
+  Result := False;
+  for i := FBlocks.Count - 1 downto 0 do
+  begin
+    b := GetBlock(i);
+    if b.Kind = bkChoices then
+      Exit(b.ChoicePicked = -1);
+    if b.Kind in [bkUser, bkBot] then
+      Exit;               // 只看最近一段：新的一轮开始了，旧选项不该再拦输入框
+  end;
+end;
+
+{ 模型想让人做选择时，让它单独写一行：
+    [[choices: 选项一 | 选项二 | 选项三]]
+  这里把标记从正文里抠掉（不然界面上会原样显示一串方括号），
+  剩下的正文照常按 Markdown 排。最多收 6 个，每个超过 48 字截断。 }
+{ 工具给图时自动补的那句说明（agent 写进历史的那条 user 消息）。
+  它不该显示成「用户说的话」——那是系统加的注记，画成左对齐的灰字更合适。
+  两种语言都要认：历史里存的是生成时那句话。 }
+function IsToolImageNote(const t: string): Boolean;
+var
+  s1, s2, s3: string;
+begin
+  s1 := Trim(t);
+  s2 := Trim('（这是刚才调用工具拿到的图片）');
+  s3 := Trim('(Image from the tool call above)');
+  Result := (s1 = s2) or (s1 = s3);
+end;
+
+{ 「［附带 1 张图片］」这类也是系统注记：它跟着图片出现，不该画成用户气泡 }
+function IsImageCountNote(const t: string): Boolean;
+var
+  s1: string;
+begin
+  s1 := Trim(t);
+  if (s1 = '') or (Length(s1) > 48) then
+    Exit(False);
+  Result := ((Pos('附带', s1) > 0) and (Pos('张图片', s1) > 0)) or
+    (Pos('image(s) attached', s1) > 0);
+end;
+
+{ 这两类都算「系统注记」：左对齐灰字，不做成右侧用户气泡 }
+function IsSystemCaption(const t: string): Boolean;
+begin
+  Result := IsToolImageNote(t) or IsImageCountNote(t);
+end;
+
+{ 一行看起来就是个图片路径（有盘符或斜杠 + 图片扩展名）就当附件行剥掉。
+  只按形状判断，不查磁盘：历史里的图早可能被删了，但路径行照样不该显示。 }
+function TChatView.StripImageLines(const t: string): string;
+var
+  lines: TStringList;
+  i: Integer;
+  ln, ext: string;
+begin
+  Result := t;
+  if (t = '') or (Pos(':\', t) = 0) and (Pos('/', t) = 0) then
+    Exit;
+  lines := TStringList.Create;
+  try
+    lines.Text := t;
+    for i := lines.Count - 1 downto 0 do
+    begin
+      ln := Trim(lines[i]);
+      ext := LowerCase(ExtractFileExt(ln));
+      if (ln <> '') and ((Pos(':\', ln) > 0) or (Pos('/', ln) > 0)) and
+         ((ext = '.png') or (ext = '.jpg') or (ext = '.jpeg') or
+          (ext = '.bmp') or (ext = '.gif') or (ext = '.webp')) then
+        lines.Delete(i);
+    end;
+    Result := Trim(lines.Text);
+  finally
+    lines.Free;
+  end;
+  if Result = '' then
+    Result := Tr('（图片）', '(image)');
+end;
+
+function TChatView.ExtractChoices(const t: string; out items: TStrArr; out clean: string): Boolean;
+const
+  cTag = '[[choices:';
+var
+  low, seg: string;
+  p0, p1, i: Integer;
+  body: string;
+  parts: TStringList;
+begin
+  Result := False;
+  items := nil;
+  clean := t;
+  low := LowerCase(t);
+  p0 := Pos(cTag, low);
+  if p0 = 0 then
+    Exit;
+  body := Copy(t, p0 + Length(cTag), Length(t));
+  p1 := Pos(']]', body);
+  if p1 = 0 then
+    Exit;
+  body := Copy(body, 1, p1 - 1);
+  parts := TStringList.Create;
+  try
+    parts.StrictDelimiter := True;
+    parts.Delimiter := '|';
+    parts.DelimitedText := body;
+    for i := 0 to parts.Count - 1 do
+    begin
+      seg := TrimU(parts[i]);
+      if seg = '' then
+        Continue;
+      if Length(seg) > 48 then
+        seg := Copy(seg, 1, 47) + '…';
+      SetLength(items, Length(items) + 1);
+      items[High(items)] := seg;
+      if Length(items) >= 6 then
+        Break;
+    end;
+  finally
+    parts.Free;
+  end;
+  if Length(items) = 0 then
+    Exit;
+  clean := TrimU(Copy(t, 1, p0 - 1) + Copy(t, p0 + Length(cTag) + p1 + 1, Length(t)));
+  Result := True;
+end;
+
 procedure TChatView.DrawBubble(b: TChatBlock; isUser: Boolean; bi: Integer);
 var
   r: TRect;
@@ -2074,6 +2791,8 @@ begin
       else
         DrawToolCard(b);
     bkReason: DrawReason(b);
+    bkImages: DrawImages(b);
+    bkChoices: DrawChoices(b, bi);
     bkFold: DrawFold(b);
     bkDivider: DrawDivider(b);
     bkNotice: DrawInline(b, clWarn);
@@ -2417,7 +3136,7 @@ end;
 
 function TChatView.Interactive(b: TChatBlock): Boolean;
 begin
-  Result := b.Kind in [bkTool, bkReason, bkFold];
+  Result := b.Kind in [bkTool, bkReason, bkFold, bkImages, bkChoices];
 end;
 
 procedure TChatView.MouseMove(Shift: TShiftState; X, Y: Integer);
@@ -2494,7 +3213,7 @@ end;
 
 procedure TChatView.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
 var
-  i: Integer;
+  i, ci: Integer;
   b: TChatBlock;
   p: Integer;
   pos: TWxTextPos;
@@ -2533,6 +3252,20 @@ begin
   if i < 0 then
     Exit;
   b := GetBlock(i);
+
+  { 0.53：缩略图点开原图；选项按钮按下就选中，交给主窗体当作用户消息发出去 }
+  if b.Kind = bkImages then
+  begin
+    OpenThumbAt(b, X, Y + FTop);
+    Exit;
+  end;
+  if b.Kind = bkChoices then
+  begin
+    ci := ChoiceAt(b, X, Y + FTop);
+    if ci >= 0 then
+      PickChoice(i, ci);
+    Exit;
+  end;
 
   // 气泡内部的滚动条：按下就跳到对应位置，拖动由 MouseMove 跟手
   if InInnerBar(b, X, Y) then

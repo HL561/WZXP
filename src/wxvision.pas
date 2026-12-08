@@ -66,9 +66,17 @@ var
   VisionOverride: TVisionFlag = vfUnknown;
   { 单张图片字节上限（配置 image.max_kb × 1024） }
   VisionLimitBytes: Integer = visionDefaultKB * 1024;
+  { 工具拿到的图要不要摆进对话区（配置 image.show_screenshot / show_read_image）。
+    默认都关：图只喂给模型，界面不额外占地方；想看的时候再打开。
+    注意这里只管「显示」，不影响模型能不能看到图。 }
+  VisionShowScreenshot: Boolean = False;
+  VisionShowReadImage: Boolean = False;
 
 procedure ApplyVisionConfig(enabled: Boolean; maxKB: Integer;
   override: TVisionFlag = vfUnknown);
+{ 工具图片的显示开关（配置 image.show_screenshot / show_read_image）。
+  只影响对话区画不画缩略图，跟「模型能不能看图」无关。 }
+procedure ApplyToolImageDisplay(showShot, showRead: Boolean);
 function SanitizeVisionKB(n: Integer): Integer;
 { 图片上传开关 + 手动指派 + 模型能力，三者合起来的最终结论 }
 function VisionEffective: TVisionFlag;
@@ -213,6 +221,12 @@ begin
   if n > visionMaxKB then
     Exit(visionMaxKB);
   Result := n;
+end;
+
+procedure ApplyToolImageDisplay(showShot, showRead: Boolean);
+begin
+  VisionShowScreenshot := showShot;
+  VisionShowReadImage := showRead;
 end;
 
 procedure ApplyVisionConfig(enabled: Boolean; maxKB: Integer;
@@ -558,9 +572,44 @@ end;
    图像解码 / 缩放 / 编码
   ========================================================= }
 
+{ 按文件头判断真实格式。项目里的图片常常扩展名跟内容对不上
+  （JPEG 存成 .png、BMP 存成 .png 都很常见），只看后缀会解出
+  "Wrong image format"，所以这里以字节头为准。 }
+function SniffImageKind(const path: string): string;
+var
+  fs: TFileStream;
+  b: array[0..7] of Byte;
+  n: Integer;
+begin
+  Result := '';
+  if not FileExistsU(path) then
+    Exit;
+  try
+    fs := TFileStream.Create(path, fmOpenRead or fmShareDenyWrite);
+  except
+    Exit;
+  end;
+  try
+    n := fs.Read(b, SizeOf(b));
+  finally
+    fs.Free;
+  end;
+  if (n >= 2) and (b[0] = $FF) and (b[1] = $D8) then
+    Exit('jpeg');
+  if n >= 4 then
+  begin
+    if (b[0] = $89) and (b[1] = $50) and (b[2] = $4E) and (b[3] = $47) then
+      Exit('png');
+    if (b[0] = Ord('G')) and (b[1] = Ord('I')) and (b[2] = Ord('F')) and (b[3] = Ord('8')) then
+      Exit('gif');
+    if (b[0] = Ord('B')) and (b[1] = Ord('M')) then
+      Exit('bmp');
+  end;
+end;
+
 function LoadImage(const path: string; out img: TFPMemoryImage; out err: string): Boolean;
 var
-  e: string;
+  e, k: string;
   r: TFPCustomImageReader;
   jr: TFPReaderJPEG;
   fs: TFileStream;
@@ -571,6 +620,12 @@ begin
   img := nil;
   err := '';
   e := LowerU(ExtractFileExt(path));
+  { 后缀不可信：JPEG 存成 .png 时按后缀会挑 PNG 解码器，报 Wrong image format }
+  k := SniffImageKind(path);
+  if k = 'jpeg' then
+    e := '.jpg'
+  else if k <> '' then
+    e := '.' + k;
   if not FileExistsU(path) then
   begin
     err := Tr('图片不存在：', 'Image not found: ') + path;

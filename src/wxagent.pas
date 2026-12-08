@@ -51,6 +51,8 @@ type
     HasCtx: Boolean;
     Ctx: TContextStats;
     Err: string;
+    { 0.53：工具刚拿到的图片（读图 / 截图工具），界面据此摆缩略图 }
+    Images: TStrArr;
   end;
 
   { 回放历史用的精简消息 }
@@ -58,9 +60,10 @@ type
     Role: string;
     Content: string;
     Fold: Boolean;    // 真 = 历史摘要（早期对话被折叠后的占位）
-    { 用户气泡要显示「附了 N 张图」。只存张数不存路径：重画历史时不需要
-      再去碰磁盘，图也早就发出去了，路径没别的用处。 }
+    { 用户气泡上的图片。0.53 起连路径一起带出去 —— 对话区要画缩略图，
+      只给张数画不出来。图片本来就落在工作目录的 images/ 下，路径不会过期。 }
     ImageCount: Integer;
+    Images: TStrArr;
   end;
   TChatItemArr = array of TChatItem;
 
@@ -204,6 +207,8 @@ type
       轻则网关忽略、重则 400。补在工具结果后面，位置也刚好：
       模型读到「截图已就绪」这句工具输出，紧接着就看到那张图。 }
     procedure ConsumeToolImagesLocked(soloOn: Boolean);
+    { show_image 攒下的图：只发事件给界面画缩略图，不进 FMsgs }
+    procedure ConsumeShownImagesLocked(soloOn: Boolean);
     procedure SetSystemLocked(const s: string);
     procedure SnapLocked;
     function SnapshotLocked: TMessageArr;
@@ -303,6 +308,10 @@ type
     procedure PersistNow;
     function History: TChatItemArr;
     procedure Meta(out title: string; out turns: Integer; out usage: TUsage);
+    { 当前自动标题（Meta 用的是 out 参数，这里给一个直接取值的形式） }
+    function TitleText: string;
+    { 把落盘的自动标题续回来（只在还没算过标题时生效） }
+    procedure SeedTitle(const t: string);
     function UpdatedAt: TDateTime;
     function ContextStats: TContextStats;
     function MessageCount: Integer;
@@ -835,16 +844,44 @@ begin
   PersistStepLocked(soloOn);
 end;
 
-procedure TAgent.ConsumeToolImagesLocked(soloOn: Boolean);
+{ show_image：模型跑脚本画了张图、想摆给用户看时走这条。
+  跟 ConsumeToolImagesLocked 的区别是**不进 FMsgs** —— 用户看得到就行，
+  再塞回上下文只是白烧 token（何况文本模型根本吃不了图）。 }
+procedure TAgent.ConsumeShownImagesLocked(soloOn: Boolean);
 var
   imgs: TStrArr;
+  ev: TWxEvent;
+  i: Integer;
+begin
+  if FTools = nil then
+    Exit;
+  imgs := FTools.TakeShownImages;
+  if Length(imgs) = 0 then
+    Exit;
+  { 路径挂到最后一条消息（就是刚加进来的那条 tool 结果）上，随 messages.jsonl 落盘：
+    show_image 的图不进上下文，但重开会话时还要能看见缩略图，只能这么存。 }
+  if Length(FMsgs) > 0 then
+  begin
+    for i := 0 to High(imgs) do
+      AttachShownImage(FMsgs[High(FMsgs)], imgs[i]);
+    PersistStepLocked(soloOn);
+  end;
+  ev := EmptyEvent(evInterject);
+  ev.Text := '';          // 没有气泡文字：只有缩略图
+  ev.Images := imgs;
+  SendEvent(ev);
+end;
+
+procedure TAgent.ConsumeToolImagesLocked(soloOn: Boolean);
+var
+  imgs, kinds, shown: TStrArr;
   i: Integer;
   m: TMessage;
   ev: TWxEvent;
 begin
   if FTools = nil then
     Exit;
-  imgs := FTools.TakePendingImages;
+  imgs := FTools.TakePendingImagesEx(kinds);
   if Length(imgs) = 0 then
     Exit;
   { 一条消息最多带 visionMaxPerMessage 张，多的留到下一轮：
@@ -856,9 +893,28 @@ begin
   for i := 0 to High(imgs) do
     AttachImage(m, imgs[i]);
   AddMessage(FMsgs, m);
-  ev := EmptyEvent(evInterject);
-  ev.Text := MessageImageNote(m);
-  SendEvent(ev);
+
+  { 界面要不要把这几张摆出来，按用户的两个开关分别判断（默认都不摆）。
+    模型该看的照看不误 —— 这里只决定对话区画不画。 }
+  SetLength(shown, 0);
+  for i := 0 to High(imgs) do
+  begin
+    if ((i <= High(kinds)) and (kinds[i] = 'screenshot') and VisionShowScreenshot) or
+       ((i <= High(kinds)) and (kinds[i] = 'read_image') and VisionShowReadImage) or
+       ((i > High(kinds)) or (kinds[i] = '')) then
+    begin
+      SetLength(shown, Length(shown) + 1);
+      shown[High(shown)] := imgs[i];
+    end;
+  end;
+
+  if Length(shown) > 0 then
+  begin
+    ev := EmptyEvent(evInterject);
+    ev.Text := MessageImageNote(m);
+    ev.Images := shown;
+    SendEvent(ev);
+  end;
   PersistStepLocked(soloOn);
 end;
 
@@ -1166,6 +1222,18 @@ begin
     n := 0;
     for i := 0 to High(FMsgs) do
     begin
+      { show_image 的图只挂在某条 tool 消息上：单独导一条「只有图、没有文字」的
+        助手项，回放时摆一排缩略图，顺序也正好在工具调用之后、正文之前 }
+      if Length(FMsgs[i].ShownImages) > 0 then
+      begin
+        SetLength(Result, n + 1);
+        Result[n].Role := RoleAssistant;
+        Result[n].Content := '';
+        Result[n].Fold := False;
+        Result[n].ImageCount := Length(FMsgs[i].ShownImages);
+        Result[n].Images := FMsgs[i].ShownImages;
+        Inc(n);
+      end;
       if FMsgs[i].Role = RoleUser then
       begin
         SetLength(Result, n + 1);
@@ -1173,6 +1241,7 @@ begin
         Result[n].Content := FMsgs[i].Content;
         Result[n].Fold := IsFoldSummary(FMsgs[i].Content);
         Result[n].ImageCount := Length(FMsgs[i].Images);
+        Result[n].Images := FMsgs[i].Images;
         Inc(n);
         Continue;
       end;
@@ -1208,6 +1277,38 @@ begin
     title := FSnapTitle;
     turns := FSnapTurns;
     usage := FSnapUsage;
+  end;
+end;
+
+function TAgent.TitleText: string;
+begin
+  if FMu.TryEnter then
+  try
+    Result := FTitle;
+    FSnapTitle := FTitle;
+  finally
+    FMu.Leave;
+  end
+  else
+    Result := FSnapTitle;
+end;
+
+{ 把落盘存下的自动标题续回来：只在还没算过标题时生效。
+  折叠过的会话重新加载时，消息里第一条提问已经不在了，靠扫描会把标题
+  换成后来某一轮 —— 这个种子就是用来顶住它的。 }
+procedure TAgent.SeedTitle(const t: string);
+begin
+  if Trim(t) = '' then
+    Exit;
+  FMu.Enter;
+  try
+    if FTitle = '' then
+    begin
+      FTitle := t;
+      FSnapTitle := t;
+    end;
+  finally
+    FMu.Leave;
   end;
 end;
 
@@ -2028,6 +2129,8 @@ var
   verdict: TGuardVerdict;
   decision: TApproveDecision;
   stale, n2: Boolean;
+  badArgs: array of Boolean;   // 这一批里哪些调用的参数不是合法 JSON
+  badRaw: TStrArr;             // 对应的原始参数（已经换成 '{}'，报错时给模型看原文）
   staleN: Integer;
   elapsed: Integer;
   toolTick: DWORD;
@@ -2164,6 +2267,21 @@ begin
               Exit;
             end;
 
+            { 参数兜底：不合法的统一换成 '{}' 再存历史，同时记下是哪几条。
+              存原样会让下一次请求 400（Assistant tool call arguments must be
+              valid JSON），整个回合就断在这里了。 }
+            SetLength(badArgs, Length(res.ToolCalls));
+            SetLength(badRaw, Length(res.ToolCalls));
+            for i := 0 to High(res.ToolCalls) do
+            begin
+              badArgs[i] := not IsJSONObjectText(res.ToolCalls[i].Arguments);
+              if badArgs[i] then
+              begin
+                badRaw[i] := res.ToolCalls[i].Arguments;
+                res.ToolCalls[i].Arguments := '{}';
+              end;
+            end;
+
             assistantMsg := NewMessage(RoleAssistant, res.Text);
             assistantMsg.ToolCalls := res.ToolCalls;
             AddMessage(FMsgs, assistantMsg);
@@ -2221,6 +2339,31 @@ begin
               ev.Tool.Args := tc.Arguments;
               ev.Tool.ReadOnly := FTools.IsReadOnlyTool(tc.Name);
               SendEvent(ev);
+
+              { 参数不合法：别拿去执行（工具只会回一句「path 不能为空」，
+                模型看不出是 JSON 坏了），直接告诉它原因，让它重来一次 }
+              if badArgs[i] then
+              begin
+                Inc(blocked);
+                note := Format(Tr('这次调用的参数不是合法 JSON（收到的是：%s）。' +
+                  '请重新调用 %s，把参数写成完整的 JSON 对象，例如 {"path":"..."}。',
+                  'The arguments were not valid JSON (received: %s). ' +
+                  'Call %s again with a complete JSON object, e.g. {"path":"..."}.'),
+                  [Copy(badRaw[i], 1, 160), tc.Name]);
+                ev := EmptyEvent(evToolResult);
+                ev.HasTool := True;
+                ev.Tool.ID := tc.ID;
+                ev.Tool.Name := tc.Name;
+                ev.Tool.Err := Tr('参数不是合法 JSON', 'Arguments were not valid JSON');
+                ev.Tool.ElapsedMs := 0;
+                SendEvent(ev);
+                toolMsg := NewMessage(RoleTool, note);
+                toolMsg.ToolCallID := tc.ID;
+                toolMsg.Name := tc.Name;
+                AddMessage(FMsgs, toolMsg);
+                PersistStepLocked(soloOn);
+                Continue;
+              end;
 
               // 重复闸
               verdict := g.Before(tc.Name, tc.Arguments, fp, note);
@@ -2327,6 +2470,8 @@ begin
 
             { 工具结果已经都进 FMsgs 了，紧接着把这一批工具要来的图片补上 }
             ConsumeToolImagesLocked(soloOn);
+            { 再通知界面「这几张图是要给用户看的」 }
+            ConsumeShownImagesLocked(soloOn);
 
             if (Length(res.ToolCalls) > 0) and (blocked = Length(res.ToolCalls)) then
             begin

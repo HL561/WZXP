@@ -10,6 +10,11 @@ uses
   SysUtils, Classes, fpjson, jsonparser, wxutil;
 
 function JSONTryParse(const s: string): TJSONData;   // 失败返回 nil，调用方负责 Free
+{ s 是不是一个合法的 JSON 对象。工具调用的 arguments 必须是它 ——
+  模型偶尔吐空串 / 半截 JSON，原样发出去网关会整条 400。 }
+function IsJSONObjectText(const s: string): Boolean;
+{ arguments 兜底：不合法（空、半截、不是对象）就返回 '{}' }
+function SafeArgsJSON(const s: string): string;
 function JParseObj(const s: string): TJSONObject;    // 失败返回空对象（调用方负责 Free）
 function JStr(o: TJSONObject; const key: string; const def: string = ''): string;
 function JInt(o: TJSONObject; const key: string; def: Integer = 0): Integer;
@@ -162,6 +167,31 @@ begin
   finally
     p.Free;
   end;
+end;
+
+function IsJSONObjectText(const s: string): Boolean;
+var
+  d: TJSONData;
+begin
+  Result := False;
+  if Trim(s) = '' then
+    Exit;
+  d := JSONTryParse(s);
+  if d = nil then
+    Exit;
+  try
+    Result := d.JSONType = jtObject;
+  finally
+    d.Free;
+  end;
+end;
+
+function SafeArgsJSON(const s: string): string;
+begin
+  if IsJSONObjectText(s) then
+    Result := s
+  else
+    Result := '{}';
 end;
 
 function JParseObj(const s: string): TJSONObject;

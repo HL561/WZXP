@@ -42,6 +42,8 @@ type
     procedure SetDisabled(const names: array of string);
     function DisabledList: TStrArr;
     procedure Toggle(const name: string; on: Boolean);
+    { 卸载：只删技能根目录的直接子目录，删前校验路径（市场窗口用） }
+    function Remove(const name: string; out err: string): Boolean;
     procedure Reload;
     function List: TSkillEntryArr;
     function ListNames: TStrArr;
@@ -250,6 +252,51 @@ begin
   finally
     FLock.Leave;
   end;
+end;
+
+function TSkillStore.Remove(const name: string; out err: string): Boolean;
+var
+  entries: TSkillEntryArr;
+  i: Integer;
+  target, root: string;
+  ok: Boolean;
+begin
+  Result := False;
+  err := '';
+  entries := List;
+  target := '';
+  for i := 0 to High(entries) do
+    if SameText(entries[i].Name, TrimU(name)) then
+    begin
+      { 关键：Dir 是相对名（weather），Path 才是 SKILL.md 的绝对路径。
+        拿 Dir 去 ExpandFileName 会被解析到程序目录，路径校验必然失败 }
+      target := ExtractFileDir(entries[i].Path);
+      if target = '' then
+        target := PathJoin(FDir, entries[i].Dir);
+      Break;
+    end;
+  if target = '' then
+  begin
+    err := '没有这个技能：' + name;
+    Exit;
+  end;
+  root := ExcludeTrailingPathDelimiter(ExpandFileName(FDir));
+  target := ExcludeTrailingPathDelimiter(ExpandFileName(target));
+  ok := (Length(target) > Length(root) + 1) and
+        SameText(Copy(target, 1, Length(root)), root) and
+        (target[Length(root) + 1] = PathDelim);
+  if not ok then
+  begin
+    err := Format('拒绝删除：目标不在技能目录下（目标 %s / 根 %s）', [target, root]);
+    Exit;
+  end;
+  if not RemoveDirTree(target) then
+  begin
+    err := '删除失败（可能被占用）：' + target;
+    Exit;
+  end;
+  Reload;
+  Result := True;
 end;
 
 procedure TSkillStore.Reload;

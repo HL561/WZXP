@@ -78,6 +78,7 @@ function ReadRcDataResource(const name: string; out data: RawByteString): Boolea
 
 implementation
 
+
 procedure SetToolTimeouts(cmdSec, depSec: Integer);
 begin
   { 配置文件里写了（>0）才覆盖，没写保持默认；上限 3600 秒防止误填天文数字 }
@@ -898,26 +899,154 @@ end;
 
 // ---------------------------------------------------------------- 浏览器
 
+{ 从注册表 App Paths 取浏览器路径（Chrome / Edge 安装时都会写这一项）。
+  32 位进程读 HKLM\SOFTWARE 会被重定向到 WOW6432Node，所以 64 位视图要显式打
+  KEY_WOW64_64KEY；两种视图 + HKCU 都试一遍，覆盖「只给当前用户装」的情况。 }
+function RegAppPathOf(const exeName: string): string;
+const
+  cBase = '\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\';
+var
+  buf: array[0..1023] of WideChar;
+
+  function TryRoot(root: HKEY; access: DWORD; out found: string): Boolean;
+  var
+    k: HKEY;
+    sz, typ: DWORD;
+    n: Integer;
+    w: string;
+  begin
+    Result := False;
+    found := '';
+    if RegOpenKeyExW(root, PWideChar(cBase + exeName), 0, access, k) <> 0 then
+      Exit;
+    try
+      sz := SizeOf(buf);
+      typ := 0;
+      if RegQueryValueExW(k, nil, nil, @typ, @buf[0], @sz) <> 0 then
+        Exit;
+      if (typ <> REG_SZ) and (typ <> REG_EXPAND_SZ) then
+        Exit;
+    finally
+      RegCloseKey(k);
+    end;
+    buf[High(buf)] := #0;
+    n := 0;
+    while (n <= High(buf)) and (buf[n] <> #0) do
+      Inc(n);
+    w := Trim(WideToU(PWideChar(@buf[0])));
+    if (Length(w) > 1) and (w[1] = '"') and (w[Length(w)] = '"') then
+      w := Copy(w, 2, Length(w) - 2);
+    w := Trim(w);
+    if (w = '') or (not FileExistsU(w)) then
+      Exit;
+    found := w;
+    Result := True;
+  end;
+
+var
+  r: string;
+begin
+  Result := '';
+  if TryRoot(HKEY_LOCAL_MACHINE, KEY_READ or KEY_WOW64_64KEY, r) then
+    Exit(r);
+  if TryRoot(HKEY_LOCAL_MACHINE, KEY_READ, r) then
+    Exit(r);
+  if TryRoot(HKEY_CURRENT_USER, KEY_READ, r) then
+    Exit(r);
+end;
+
 function FindBrowser: string;
 var
-  cands: array[0..6] of string;
+  cands: TStringList;
+
+  { 把「基准目录 + 相对路径」加进候选表；基准目录为空就跳过 }
+  procedure Add(const base, rel: string);
+  begin
+    if Trim(base) = '' then
+      Exit;
+    cands.Add(PathJoin(base, rel));
+  end;
+
+  { 读注册表里的 ProgramFilesDir：这台机器的 %ProgramFiles% 曾经被某个安装器
+    改成了 x86 目录，只信环境变量就会漏掉真正的 64 位 Program Files }
+  function PFDir(const valueName: string; view: DWORD): string;
+  var
+    k: HKEY;
+    buf: array[0..511] of WideChar;
+    sz, typ: DWORD;
+  begin
+    Result := '';
+    if RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+      '\SOFTWARE\Microsoft\Windows\CurrentVersion', 0,
+      KEY_READ or view, k) <> 0 then
+      Exit;
+    try
+      sz := SizeOf(buf);
+      typ := 0;
+      if RegQueryValueExW(k, PWideChar(valueName), nil, @typ, @buf[0], @sz) = 0 then
+        if (typ = REG_SZ) or (typ = REG_EXPAND_SZ) then
+        begin
+          buf[High(buf)] := #0;
+          Result := Trim(WideToU(PWideChar(@buf[0])));
+        end;
+    finally
+      RegCloseKey(k);
+    end;
+  end;
+
+var
   i: Integer;
-  pf, pf86, local: string;
+  pf, pf86, local, sysdrive, rel: string;
 begin
-  pf := SysUtils.GetEnvironmentVariable('ProgramFiles');
-  pf86 := SysUtils.GetEnvironmentVariable('ProgramFiles(x86)');
-  local := SysUtils.GetEnvironmentVariable('LOCALAPPDATA');
-  cands[0] := PathJoin(PathJoin(pf, 'Google\Chrome\Application'), 'chrome.exe');
-  cands[1] := PathJoin(PathJoin(pf86, 'Google\Chrome\Application'), 'chrome.exe');
-  cands[2] := PathJoin(PathJoin(local, 'Google\Chrome\Application'), 'chrome.exe');
-  cands[3] := PathJoin(PathJoin(pf86, 'Microsoft\Edge\Application'), 'msedge.exe');
-  cands[4] := PathJoin(PathJoin(pf, 'Microsoft\Edge\Application'), 'msedge.exe');
-  cands[5] := PathJoin(PathJoin(pf, 'Chromium\Application'), 'chrome.exe');
-  cands[6] := PathJoin(PathJoin(local, 'Chromium\Application'), 'chrome.exe');
-  for i := 0 to High(cands) do
-    if (cands[i] <> '') and FileExistsU(cands[i]) then
-      Exit(cands[i]);
   Result := '';
+  cands := TStringList.Create;
+  try
+    pf := SysUtils.GetEnvironmentVariable('ProgramFiles');
+    pf86 := SysUtils.GetEnvironmentVariable('ProgramFiles(x86)');
+    local := SysUtils.GetEnvironmentVariable('LOCALAPPDATA');
+    sysdrive := SysUtils.GetEnvironmentVariable('SystemDrive');
+
+    { Chrome：64 位目录优先，其次 x86，再是当前用户安装 }
+    rel := 'Google\Chrome\Application\chrome.exe';
+    Add(pf, rel);
+    Add(PFDir('ProgramFilesDir', KEY_WOW64_64KEY), rel);
+    Add(PathJoin(sysdrive, 'Program Files'), rel);
+    Add(pf86, rel);
+    Add(PFDir('ProgramFilesDir (x86)', 0), rel);
+    Add(PathJoin(sysdrive, 'Program Files (x86)'), rel);
+    Add(local, rel);
+
+    { Chromium }
+    rel := 'Chromium\Application\chrome.exe';
+    Add(pf, rel);
+    Add(PFDir('ProgramFilesDir', KEY_WOW64_64KEY), rel);
+    Add(local, rel);
+
+    { Edge 放最后：用户机器上多半两个都有，优先用 Chrome }
+    rel := 'Microsoft\Edge\Application\msedge.exe';
+    Add(pf86, rel);
+    Add(PFDir('ProgramFilesDir (x86)', 0), rel);
+    Add(PathJoin(sysdrive, 'Program Files (x86)'), rel);
+    Add(pf, rel);
+    Add(PFDir('ProgramFilesDir', KEY_WOW64_64KEY), rel);
+    Add(PathJoin(sysdrive, 'Program Files'), rel);
+    Add(local, rel);
+
+    for i := 0 to cands.Count - 1 do
+      if (cands[i] <> '') and FileExistsU(cands[i]) then
+        Exit(cands[i]);
+
+    { 安装位置实在不常见（装 D 盘等）：查注册表 App Paths }
+    Result := RegAppPathOf('chrome.exe');
+    if Result <> '' then
+      Exit;
+    Result := RegAppPathOf('msedge.exe');
+    if Result <> '' then
+      Exit;
+    Result := RegAppPathOf('chromium.exe');
+  finally
+    cands.Free;
+  end;
 end;
 
 // ---------------------------------------------------------------- 打开文件夹

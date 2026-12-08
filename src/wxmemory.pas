@@ -41,6 +41,11 @@ type
     { 用户手动改过的会话名。空 = 还没改过，继续用 agent 从首条消息
       自动生成的那个标题（改回空串就是「恢复自动标题」）。 }
     Title: string;
+    { 自动标题（由首条用户消息生成）落盘一份。上下文折叠会把最早那几轮
+      挪进 archive、正文里只剩折叠摘要，重新加载时按消息再推一遍就会
+      拿「折叠后的第一条提问」当标题，侧栏名字就变了。所以第一次算出来
+      就存下来，重启后原样用。 }
+    AutoTitle: string;
     { 归档：从侧栏主列表收起来，消息一条不删，随时能取消归档 }
     Archived: Boolean;
   end;
@@ -96,6 +101,7 @@ implementation
 function EmptySessionMeta: TSessionMeta;
 begin
   Result.WorkDir := '';
+  Result.AutoTitle := '';
   Result.DefaultDir := False;
   Result.Tokens := 0;
   Result.TokensIn := 0;
@@ -489,6 +495,8 @@ begin
       { 重命名与归档都只在「有值」时写，老会话的 session.json 不会平白长两行 }
       if meta.Title <> '' then
         o.Add('title', meta.Title);
+      if meta.AutoTitle <> '' then
+        o.Add('autotitle', meta.AutoTitle);
       if meta.Archived then
         o.Add('archived', True);
       o.CompressedJSON := True;
@@ -532,6 +540,7 @@ begin
       Result.Cached := o.Get('cached_tokens', UsageUnknown);
       Result.CachePrompt := o.Get('cache_prompt', 0);
       Result.Title := o.Get('title', '');
+      Result.AutoTitle := o.Get('autotitle', '');
       Result.Archived := o.Get('archived', False);
     end;
     d.Free;

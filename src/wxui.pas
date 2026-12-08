@@ -17,8 +17,8 @@ unit wxui;
 interface
 
 uses
-  SysUtils, Classes, SyncObjs, Graphics, Controls, Forms, StdCtrls, ExtCtrls,
-  ComCtrls, Dialogs, Menus, LCLType, LCLIntf, LMessages, Types,
+  Windows, Math, SysUtils, Classes, SyncObjs, Graphics, Controls, Forms, StdCtrls, ExtCtrls,
+  ComCtrls, Dialogs, Menus, Clipbrd, LCLType, LCLIntf, LMessages, Types, shellapi,
   wxutil, wxtypes, wxconfig, wxguard, wxcontext, wxprovider, wxtools, wxmemory,
   wxmemo, wxskills, wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxbrowser,
   wxhub, wxmain, wxtheme, wxdraw, wxchatview, wxdialogs, wxi18n,
@@ -113,9 +113,14 @@ type
     FTop: Integer;
     FOnPick: TWxStrProc;
     FOnMenu: TSessMenuEvent;
+    { 正在跑任务的那个会话（不一定是当前高亮的那个）：画一个回转的忙标志 }
+    FRunID: string;
+    FSpin: Integer;
+    FSpinTimer: TTimer;
     { 行高、标题字高按当前字号量出来的（46 只是下限）。字号调到 12 时
       9pt 变 12pt，写死 46 会让标题和副行叠在一起。 }
     FItemH, FTitleH: Integer;
+    procedure SpinTick(Sender: TObject);
     function ContentH: Integer;
     function IndexAt(Y: Integer): Integer;
     procedure SetTop(v: Integer);
@@ -130,6 +135,8 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     procedure SetData(const a: TSessionInfoArr);
+    { 运行中标记：传空串表示没有任务在跑 }
+    procedure SetBusyID(const id: string);
     { 换字号后调用：重量行高并重新滚动定位 }
     procedure SyncMetrics;
     property ItemH: Integer read FItemH;
@@ -208,8 +215,25 @@ type
     { 顶栏「思考中」：本轮开始 / 工具返回后为真，首段正文或工具调用时清除 }
     FThinking: Boolean;
     FInputBox: TInputBox;
+    { 0.53：待发图片不再往输入框里塞路径（一串 C:/... 很难看），单独存一份，
+      用输入框上方的一条提示代替；发送时才和输入框里手写的路径合并 }
+    FAttachedImgs: TStrArr;
+    { 附件提示放在工具行里（跟「只读模式 / 清空对话 / ＋」同一行）：
+      以前它是输入框上面的一条 24px 横条，一显示就把输入框压矮，
+      发送键也得跟着变矮 —— 为了一个提示改动整个输入区，不划算。 }
+    FAttachLbl: TLabel;
     FInput: TMemo;
     FSendBtn, FStopBtn: TWxButton;
+    { 停止键的两段式：第一次「停止」= 让模型在下一步收尾；
+      第二次（键名已变「强制退出」）= 立刻放开界面，不等这一轮。 }
+    FStopHard: Boolean;
+    { 强制退出时记下被放弃的那条线程 id：它后来的事件一律丢掉，别再往
+      对话区里塞半截内容。只认这个 id，别的会话 / 定时任务的事件照常处理。 }
+    FAbortedTid: TThreadID;
+    { 已经画进对话区、还在排队等工具收尾的插话：Objects 是气泡的块下标，
+      Strings 是原文。事件（evInterject）回来时把「排队中」那行去掉 ——
+      插话是在**工具执行完、下一步开始前**才真正进上下文的，界面上要看得懂这一点。 }
+    FInterjectBlocks: TStringList;
     FStatusPanel: TPanel;
     FStatusLabel: TWxText;
     FTimer: TTimer;
@@ -255,6 +279,9 @@ type
     FMenu: TPopupMenu;
     FMenuID: string;
     FBusy: Boolean;
+    { 非空 = 正在「只读旁看」另一个会话：运行中的那一轮照跑，它的输出先用
+      FreezeUi 攒着，界面上显示的是被点开的那个会话的历史，输入禁用 }
+    FPeekID: string;
     FLastTool: Integer;
     FReasonIdx: Integer;
     FThemeAtOpen: TThemeId;   // 打开设置窗口前的主题，关掉后比对是否需要换肤
@@ -292,15 +319,52 @@ type
     { 界面语言换过之后重取一遍静态文案（控件 Caption 是建的时候定的，不会自己变） }
     procedure Relocalize;
     procedure RenderHistory;
+    { 渲染指定 agent 的历史（RenderHistory / 只读旁看共用） }
+    procedure RenderAgentHistory(ag: TAgent);
+    { 只读旁看另一个会话：不动活动会话、不碰运行中的 agent }
+    procedure RenderPeek(const id: string);
+    { 旁看结束时把攒着的事件丢掉（它们的画面已经不是当前会话了） }
+    procedure DiscardPendingEvents;
+    { 旁看状态下的输入/发送可用性 }
+    procedure SyncPeekInput;
     procedure OpenPage(p: TDlgPage);
 
     procedure DoSend(Sender: TObject);
+    { 模型给的选项被点中：等于用户发了这句话，走同一条发送流程 }
+    procedure DoChatChoice(bi: Integer; const pick: string);
+    { 选了「其他」：不发送，把输入区放回来让用户自己写 }
+    procedure DoChatChoiceOther(Sender: TObject);
+    { 0.53：把文件拖进窗口 / 直接 Ctrl+V 粘贴截图 —— 这两条路以前都没有，
+      用户把图拖进来时什么都没发生，看起来就像「缩略图功能坏了」。
+      拖放走 Application.OnMessage 接 WM_DROPFILES；粘贴拦输入框的 Ctrl+V。 }
+    procedure DoDropFiles(Sender: TObject; const FileNames: array of String);
+    procedure AppendPaths(const paths: TStrArr);
+    function TryPasteImage: Boolean;
+    { 气泡上只显示用户说的话，图片路径行去掉（缩略图已经表达了这件事） }
+    function RemoveImagePaths(const txt: string): string;
+    procedure AddAttachedImages(const paths: TStrArr);
+    procedure ClearAttachedImages;
+    procedure UpdateAttachBar;
+    procedure DoClearAttach(Sender: TObject);
+    function MergeImages(const a, b: TStrArr): TStrArr;
+    { 有「摆着没选」的选项时把输入区收起来 —— 那一刻该先答题，不该让用户再打一段 }
+    procedure ApplyChoiceMode;
     procedure DoStop(Sender: TObject);
     { 对话进行中把输入框内容当插话交给当前 agent }
     procedure DoInterject;
+    { 发送/插话键的高度跟着输入框走（附件条出现时输入框会矮一截） }
+    procedure LayoutComposerButtons;
+    { 强制退出本轮：丢掉后续事件、立刻放开界面，线程交给孤儿回收 }
+    procedure ForceQuitTurn;
+    { 插话气泡的「排队中」标记：加 / 去掉（delivered=True 时换成正式正文） }
+    function PendingInterjectHint: string;
+    procedure MarkInterjectPending(bi: Integer; const txt: string);
+    procedure ClearInterjectPending(deliverText: string);
     { 回合结束后，把没来得及消费的插话自动续成下一轮 }
     procedure StartPendingInterjects;
-    procedure StartRun(const txt: string);
+    { 发起一轮对话。返回 False 表示没发出去（上一轮还在收尾 / 没填 Key），
+      调用方要据此把草稿留在输入框里 —— 先清空再调用会让人以为消息被吞了 }
+    function StartRun(const txt: string; ShowBubble: Boolean = True): Boolean;
     { 定时任务：20 秒看一次表，到点的逐个执行 }
     procedure OnSchedTick(Sender: TObject);
     { 返回空串 = 已提交；否则是一句「为什么没跑」的原因（设置页「立即执行」要显示） }
@@ -853,10 +917,39 @@ begin
   Color := clSide;
   FItemH := cSessItemH;
   FTitleH := 17;
+  { 忙标志的转动：只在有任务时开 }
+  FSpinTimer := TTimer.Create(Self);
+  FSpinTimer.Interval := 90;
+  FSpinTimer.Enabled := False;
+  FSpinTimer.OnTimer := @SpinTick;
 end;
 
 { 46 高、标题 5、副行 24 这套数是在 9pt 下量的；字号放大后按实测字高重算，
   不然两行会压在一起。46 留作下限，字号调小不会把行挤扁。 }
+procedure TSessionList.SetBusyID(const id: string);
+begin
+  if FRunID = id then
+    Exit;
+  FRunID := id;
+  { 只有真有任务时才转：空闲时不该有空转的定时器 }
+  if FSpinTimer <> nil then
+    FSpinTimer.Enabled := id <> '';
+  Invalidate;
+end;
+
+{ 忙标志每 90ms 转 40 度：够顺，又不至于频繁重画整列 }
+procedure TSessionList.SpinTick(Sender: TObject);
+begin
+  if FRunID = '' then
+    Exit;
+  { 顺时针转：角度递减。GDI 的 Arc 本身是逆时针画的，所以靠角度往回走来
+    把「缺口」的移动方向转成顺时针 —— 看起来就是常见的加载转圈 }
+  Dec(FSpin, 40);
+  if FSpin < 0 then
+    Inc(FSpin, 360);
+  Invalidate;
+end;
+
 procedure TSessionList.SyncMetrics;
 var
   hTitle, hMeta: Integer;
@@ -934,6 +1027,8 @@ end;
 procedure TSessionList.Paint;
 var
   i, y, x0, x1, cy, barH: Integer;
+  spx, spy, spr: Integer;
+  ang: Double;
   r: TRect;
   t1, meta: string;
   act: Boolean;
@@ -986,7 +1081,26 @@ begin
       Canvas.Font.Color := clText;
     Canvas.Brush.Style := bsClear;
     Canvas.TextOut(r.Left + 13, r.Top + 5,
-      Ellipsize(Canvas, t1, r.Right - r.Left - 24));
+      Ellipsize(Canvas, t1, r.Right - r.Left - 40));
+
+    { 运行中标记：右上角一个回转的忙标志（3/4 圆弧，每 90ms 转 40 度）。
+      高亮项与运行项可能不是同一个（旁看别的会话时），所以它跟着 FRunID 走。 }
+    if (FRunID <> '') and (FItems[i].ID = FRunID) then
+    begin
+      spx := r.Right - 11;
+      spy := r.Top + 14;
+      spr := 5;
+      ang := DegToRad(FSpin);
+      Canvas.Brush.Style := bsClear;
+      Canvas.Pen.Style := psSolid;
+      Canvas.Pen.Color := clAccent;
+      Canvas.Pen.Width := 2;
+      Canvas.Arc(spx - spr, spy - spr, spx + spr, spy + spr,
+        spx + Round(spr * Cos(ang)), spy - Round(spr * Sin(ang)),
+        spx + Round(spr * Cos(ang + 1.5 * Pi)), spy - Round(spr * Sin(ang + 1.5 * Pi)));
+      Canvas.Pen.Width := 1;
+      Canvas.Brush.Style := bsClear;
+    end;
 
     // 副行：目录 · N 轮 · 摘要
     meta := Format(Tr('%s · %d 轮', '%s · %d turns'), [FItems[i].WorkDirName, FItems[i].Turns]);
@@ -1121,6 +1235,7 @@ begin
     FreeAndNil(FLock);
   end;
   FreeAndNil(FMeas);
+  FreeAndNil(FInterjectBlocks);
   inherited Destroy;
 end;
 
@@ -1134,6 +1249,9 @@ begin
   FLock := SyncObjs.TCriticalSection.Create;
   FEvents := TList.Create;
   FDeferred := TList.Create;
+  FStopHard := False;
+  FAbortedTid := 0;
+  FInterjectBlocks := TStringList.Create;
   FUIFrozen := False;
   FPending := 0;
   FDetail := False;
@@ -1466,6 +1584,8 @@ begin
   FChat.Align := alClient;
   FChat.OnPickExample := @DoPickExample;
   FChat.OnAskDetail := @DoAskDetail;
+  FChat.OnChoice := @DoChatChoice;   // 点了模型给的选项
+  FChat.OnChoiceOther := @DoChatChoiceOther;   // 点了「其他（自己输入）」
 end;
 
 procedure TMainForm.SyncStatusBar;
@@ -1557,7 +1677,8 @@ begin
     交给 DoPlusMenu 在每次弹出前按当时的判断重建。 }
   FPlusMenu := TPopupMenu.Create(Self);
 
-  FTurnInfo := NewText(FToolRow, '', 390, 9, 470, 16, clMuted);
+  { 附件提示占住了 386 起的这段，回合信息从 575 起排，免得长文本撞上去 }
+  FTurnInfo := NewText(FToolRow, '', 575, 9, 285, 16, clMuted);
   FTurnInfo.Anchors := [akLeft, akTop, akRight];
   FTurnInfo.Alignment := taRightJustify;
 
@@ -1589,6 +1710,17 @@ begin
   FStopBtn.Dark := True;
   FStopBtn.Visible := False;
 
+  { 附件提示：挂在工具行里「＋」右边，有图才显示。
+    放这儿的好处是**不占输入区高度** —— 输入框和发送键的高度永远不变，
+    提示只是多一行小字，看着也不挤。 }
+  FAttachLbl := NewLabel(FToolRow, '', 386, 9, clAccent);
+  SetUiFont(FAttachLbl.Font, 8);
+  FAttachLbl.Cursor := crHandPoint;
+  FAttachLbl.ShowHint := True;
+  FAttachLbl.Hint := Tr('点击移除全部图片', 'Click to remove all images');
+  FAttachLbl.Visible := False;
+  FAttachLbl.OnClick := @DoClearAttach;
+
   FInputBox := TInputBox.Create(FComposer);
   FInputBox.Parent := FComposer;
   FInputBox.Align := alClient;
@@ -1598,6 +1730,10 @@ begin
 
   FInput := FInputBox.Memo;
   FInput.OnKeyDown := @DoInputKey;
+
+  { 0.53：文件拖放。LCL 自己处理 WM_DROPFILES（会给相关窗口 DragAcceptFiles），
+    这里只挂一个全局回调，拖到主窗、输入框还是对话区都能收到 }
+  Application.AddOnDropFilesHandler(@DoDropFiles, True);
   FInput.OnKeyPress := @DoInputChar;
   FInput.OnChange := @DoInputChange;
   FInput.ScrollBars := ssNone;
@@ -1654,6 +1790,13 @@ begin
         SetLength(shown, Length(shown) + 1);
         shown[High(shown)] := a[i];
       end;
+
+  { 旁看时：侧栏高亮跟着「正在查看」的那个会话，而不是仍在运行的那个。
+    否则高亮停在运行中的会话上，用户点它时列表认为「已经是选中项」，
+    不触发切换 —— 这就是「切不回去」的直接原因。 }
+  if FPeekID <> '' then
+    for i := 0 to High(shown) do
+      shown[i].Active := (shown[i].ID = FPeekID);
 
   SetLength(FSessionIDs, Length(shown));
   for i := 0 to High(shown) do
@@ -2014,10 +2157,9 @@ end;
 
 { 把当前会话的历史摊回对话区。原版网页每次打开会话都会拉一遍完整历史，
    这边同样处理，否则侧栏写着「3 轮」而正文一片空白，很容易以为丢了记录。 }
-procedure TMainForm.RenderHistory;
+procedure TMainForm.RenderAgentHistory(ag: TAgent);
 var
   h: TChatItemArr;
-  ag: TAgent;
   i: Integer;
   items: THistArr;
 begin
@@ -2029,7 +2171,6 @@ begin
   FChat.Clear;
   FLastTool := -1;
   FReasonIdx := -1;
-  ag := FApp.Hub.ActiveAgent;
   if ag = nil then
     Exit;
   h := ag.History;
@@ -2039,14 +2180,48 @@ begin
     items[i].Role := h[i].Role;
     items[i].Text := h[i].Content;
     items[i].Fold := h[i].Fold;
+    { 0.53：把图片一起带过去 —— 少了这两行，重开会话就只剩文字，
+      缩略图和「附带 N 张图片」全都消失，看着就像功能没做 }
+    items[i].ImageCount := h[i].ImageCount;
+    items[i].Images := h[i].Images;
   end;
   FChat.RenderHistory(items);
+end;
+
+procedure TMainForm.RenderHistory;
+begin
+  RenderAgentHistory(FApp.Hub.ActiveAgent);
+end;
+
+{ 只读旁看某个会话：只管画，不动 Hub 的活动会话，也不碰运行中的 agent }
+procedure TMainForm.RenderPeek(const id: string);
+var
+  ag: TAgent;
+  inf: TSessionInfo;
+  t: string;
+begin
+  ag := FApp.Hub.AgentOf(id);
+  if ag = nil then
+  begin
+    FChat.Clear;
+    FChat.AddNotice(Tr('这个会话还没有载入，暂时只能看列表。',
+      'This conversation is not loaded yet; only the list is available.'));
+    Exit;
+  end;
+  RenderAgentHistory(ag);
+  if not SessInfoOf(id, inf) then
+    inf.Title := id;
+  { 顶上留一条提示：这是只读视图，运行中的那一轮不在这里 }
+  t := Format(Tr('只读查看「%s」——另一轮还在运行，结束后会自动切到这里，期间不能输入。',
+    'Read-only view of "%s" - another turn is still running; it switches here when done, typing is disabled.'),
+    [inf.Title]);
+  FChat.AddNotice(t);
 end;
 
 procedure TMainForm.UpdateSendEnabled;
 begin
   if FSendBtn <> nil then
-    FSendBtn.Enabled := TrimU(FInput.Lines.Text) <> '';
+    FSendBtn.Enabled := (FPeekID = '') and (TrimU(FInput.Lines.Text) <> '');
 end;
 
 procedure TMainForm.DoInputChange(Sender: TObject);
@@ -2183,51 +2358,370 @@ begin
        FLastSpeed / 1000]);
 end;
 
-procedure TMainForm.SetBusy(b: Boolean);
+{ 发送 / 插话 / 停止 三个键的高度都从输入框的实际高度来。
+  以前是按「底部面板高度 - 工具行 - 留白」算的，可附件条（「已附加 N 张图片」）
+  一出现，输入框矮了 24 像素、按钮却还是老高度 —— 右边一列比左边高出一截，
+  看着就很怪。现在直接读 FInputBox.Height，附件条显隐都跟着走。 }
+procedure TMainForm.LayoutComposerButtons;
 var
   h, half: Integer;
 begin
+  if (FSendBtn = nil) or (FStopBtn = nil) then
+    Exit;
+  h := FInputBox.Height;
+  if h < 52 then
+    h := 52;
+  { 运行时「插话」贴顶、「停止」贴底，各比半高再小 6 像素，
+    中间留 12 像素空档，避免两个按钮边缘挤在一起。 }
+  half := h div 2 - 6;
+  if half < 22 then
+    half := 22;
+  if FBusy then
+  begin
+    FSendBtn.Height := half;
+    FStopBtn.Height := half;
+  end
+  else
+  begin
+    FSendBtn.Height := h;
+    FStopBtn.Height := half;
+  end;
+end;
+
+procedure TMainForm.SetBusy(b: Boolean);
+var
+  pid: string;
+begin
   FBusy := b;
+  { 侧栏：把「正在跑」的圆点挂到这一轮的会话上（旁看时它也不是高亮项） }
+  if FSessionList <> nil then
+    if b then
+      FSessionList.SetBusyID(FApp.Hub.ActiveID)
+    else
+      FSessionList.SetBusyID('');
   { 运行中不收输入框，也不藏发送键 —— 它变成「插话」，停止键还在旁边。
     这样用户中途发现问题可以直接补一句，模型下一步就能看到。 }
   FSendBtn.Visible := True;
-  { 输入区净高 = FBottom 高度 - 工具行 - 上下留白(2+8)。
-    空闲时「发送」撑满；运行时「插话」贴顶、「停止」贴底，各比半高再小
-    6 像素，中间留 12 像素空档，避免两个按钮边缘挤在一起。 }
-  h := FBottom.Height - toolbarH - 10;
-  if h < 62 then
-    h := 62;
-  half := h div 2 - 6;
-  if half < 24 then
-    half := 24;
   if b then
   begin
     FSendBtn.Caption := Tr('插话', 'Interject');
-    FSendBtn.Height := half;
-    FSendBtn.BorderSpacing.Bottom := 0;
-    FStopBtn.Height := half;
+    FStopBtn.Caption := Tr('停止', 'Stop');
+    FStopHard := False;
     FStatusLabel.Caption := Tr('正在处理…', 'Working…');
   end
   else
   begin
     FSendBtn.Caption := Tr('发送', 'Send');
-    FSendBtn.Height := h;
-    FSendBtn.BorderSpacing.Bottom := 0;
+    FStopBtn.Caption := Tr('停止', 'Stop');
+    FStopHard := False;
   end;
+  FSendBtn.BorderSpacing.Bottom := 0;
   FStopBtn.Visible := b;
+  LayoutComposerButtons;
   UpdateSendEnabled;
   if not b then
+  begin
+    { 这一轮结束：如果刚才在旁看别的会话，现在正式落过去（期间攒的实时输出
+      已经不适用于画面了，直接丢掉；那轮的记录 agent 已经落盘） }
+    if FPeekID <> '' then
+    begin
+      pid := FPeekID;
+      FPeekID := '';
+      DiscardPendingEvents;
+      { 旁看的会话可能在这一轮里被删掉了：切不过去就留在原会话 }
+      if FApp.Hub.Switch(pid) then
+      begin
+        RefreshSessions;
+        RefreshState;
+        RefreshPurpose;
+        RenderHistory;
+        SyncPeekInput;
+        FStatusLabel.Caption := Tr('那一轮已结束，已切换到当前查看的会话',
+          'That turn finished; switched to the conversation you were viewing');
+      end
+      else
+      begin
+        RefreshState;
+        SyncPeekInput;
+      end;
+      Exit;
+    end;
     RefreshState;
+  end;
 end;
 
 { =========================================================
    交互
    ========================================================= }
 
+procedure TMainForm.ApplyChoiceMode;
+begin
+  { 选项摆着没选的时候把底部输入区整块收起来：模型在等一个明确的答案，
+    这时候还留着输入框，用户很容易又打一段话把选项晾在那儿。
+    选择（或下一轮问答开始）之后自动恢复。 }
+  if FBottom <> nil then
+    FBottom.Visible := not FChat.HasPendingChoice;
+end;
+
+procedure TMainForm.DoChatChoice(bi: Integer; const pick: string);
+begin
+  { 点选项等于发这句话：塞进输入框只是借它的清空/禁用逻辑，紧接着就发 }
+  if FBusy then
+    Exit;
+  FInput.Lines.Text := pick;
+  DoSend(nil);
+  ApplyChoiceMode;
+end;
+
+procedure TMainForm.DoDropFiles(Sender: TObject; const FileNames: array of String);
+var
+  i: Integer;
+  imgs, others: TStrArr;
+begin
+  SetLength(imgs, 0);
+  SetLength(others, 0);
+  for i := 0 to High(FileNames) do
+  begin
+    if TrimU(FileNames[i]) = '' then
+      Continue;
+    if IsImageFile(FileNames[i]) and FileExistsU(FileNames[i]) then
+    begin
+      SetLength(imgs, Length(imgs) + 1);
+      imgs[High(imgs)] := FileNames[i];
+    end
+    else
+    begin
+      SetLength(others, Length(others) + 1);
+      others[High(others)] := FileNames[i];
+    end;
+  end;
+  { 图片挂到附件条上（发送时才发给模型），其它文件还是插路径 —— 和「添加文件」一致 }
+  if Length(imgs) > 0 then
+  begin
+    AddAttachedImages(imgs);
+    FStatusLabel.Caption := Format(Tr('已拖入 %d 张图片，按 Enter 发给模型',
+      '%d image(s) dropped — press Enter to send'), [Length(imgs)]);
+  end;
+  if Length(others) > 0 then
+    AppendPaths(others);
+end;
+
+procedure TMainForm.AppendPaths(const paths: TStrArr);
+var
+  s: string;
+  i: Integer;
+begin
+  if Length(paths) = 0 then
+    Exit;
+  s := TrimU(FInput.Lines.Text);
+  for i := 0 to High(paths) do
+  begin
+    if s <> '' then
+      s := s + #13#10;
+    s := s + paths[i];
+  end;
+  FInput.Lines.Text := s;
+  FInput.SelStart := Length(s);
+  FInput.SetFocus;
+  FStatusLabel.Caption := Format(Tr('已添加 %d 个文件，按 Enter 发送',
+    '%d file(s) added — press Enter to send'), [Length(paths)]);
+end;
+
+function TMainForm.TryPasteImage: Boolean;
+var
+  bmp: Graphics.TBitmap;
+  tmp: Graphics.TBitmap;
+  png: TPortableNetworkGraphic;
+  h: HBITMAP;
+  dir, path: string;
+  one: TStrArr;
+begin
+  Result := False;
+  { LCL 的 TClipboard 只公开了文本读写（图像那几个方法是 protected），
+    这里直接走 Win32：拿 CF_BITMAP 的句柄，复制像素后再放掉句柄（不释放系统资源） }
+  if not OpenClipboard(0) then
+    Exit;
+  try
+    h := HBITMAP(GetClipboardData(CF_BITMAP));
+    if h = 0 then
+      Exit;
+    bmp := Graphics.TBitmap.Create;
+    tmp := Graphics.TBitmap.Create;
+    try
+      try
+        tmp.Handle := h;
+        bmp.Assign(tmp);
+      except
+        Exit;
+      end;
+      tmp.Handle := 0;          // 句柄是系统的，别让 TBitmap 去 Destroy 它
+      if (bmp.Width <= 0) or (bmp.Height <= 0) then
+        Exit;
+      dir := ImagesDirOf(FApp.Hub.SessionWorkDir(FApp.Hub.ActiveID));
+      if not ForceDirectories(dir) then
+        Exit;
+      path := IncludeTrailingPathDelimiter(dir) + 'paste_' +
+        FormatDateTime('yyyymmdd-hhnnsszzz', Now) + '.png';
+      try
+        { 注意：TBitmap.SaveToFile 不看扩展名，写出来永远是 BMP（文件头 42 4D）。
+          以前直接把 `paste_xxx.png` 交给它，磁盘上就成了「叫 png 的 BMP」——
+          后面 read_image / 缩略图按后缀解码就会报 Wrong image format。
+          这里显式转成 TPortableNetworkGraphic 再存，才是真正的 PNG。 }
+        png := TPortableNetworkGraphic.Create;
+        try
+          png.Assign(bmp);
+          png.SaveToFile(path);
+        finally
+          png.Free;
+        end;
+      except
+        Exit;
+      end;
+    finally
+      tmp.Free;
+      bmp.Free;
+    end;
+  finally
+    CloseClipboard;
+  end;
+  SetLength(one, 1);
+  one[0] := path;
+  AddAttachedImages(one);
+  FStatusLabel.Caption := Tr('已把截图存成本地图片，按 Enter 一起发出去',
+    'Screenshot saved as a local image — press Enter to send');
+  Result := True;
+end;
+
+function TMainForm.RemoveImagePaths(const txt: string): string;
+var
+  lines: TStringList;
+  i: Integer;
+begin
+  lines := TStringList.Create;
+  try
+    lines.Text := txt;
+    for i := lines.Count - 1 downto 0 do
+      if IsImageFile(TrimU(lines[i])) and FileExistsU(TrimU(lines[i])) then
+        lines.Delete(i);
+    Result := TrimU(lines.Text);
+  finally
+    lines.Free;
+  end;
+  if Result = '' then
+    Result := Tr('（图片）', '(image)');
+end;
+
+function TMainForm.MergeImages(const a, b: TStrArr): TStrArr;
+var
+  i, k, n: Integer;
+  dup: Boolean;
+begin
+  SetLength(Result, 0);
+  n := 0;
+  for i := 0 to High(a) do
+  begin
+    if TrimU(a[i]) = '' then
+      Continue;
+    dup := False;
+    for k := 0 to n - 1 do
+      if SameText(Result[k], a[i]) then
+      begin
+        dup := True;
+        Break;
+      end;
+    if dup then
+      Continue;
+    SetLength(Result, n + 1);
+    Result[n] := a[i];
+    Inc(n);
+  end;
+  for i := 0 to High(b) do
+  begin
+    if TrimU(b[i]) = '' then
+      Continue;
+    dup := False;
+    for k := 0 to n - 1 do
+      if SameText(Result[k], b[i]) then
+      begin
+        dup := True;
+        Break;
+      end;
+    if dup then
+      Continue;
+    SetLength(Result, n + 1);
+    Result[n] := b[i];
+    Inc(n);
+  end;
+end;
+
+procedure TMainForm.UpdateAttachBar;
+begin
+  if FAttachLbl = nil then
+    Exit;
+  { 只切标签的显隐：它挂在工具行里，不参与输入区的对齐，
+    所以输入框和发送键的高度一点都不会变 }
+  FAttachLbl.Visible := Length(FAttachedImgs) > 0;
+  if FAttachLbl.Visible then
+    FAttachLbl.Caption := Format(Tr('已附加 %d 张图片 · 点这里移除',
+      '%d image(s) attached · click to remove'), [Length(FAttachedImgs)])
+  else
+    FAttachLbl.Caption := '';
+end;
+
+procedure TMainForm.AddAttachedImages(const paths: TStrArr);
+var
+  i, j: Integer;
+  dup: Boolean;
+begin
+  for i := 0 to High(paths) do
+  begin
+    if TrimU(paths[i]) = '' then
+      Continue;
+    dup := False;
+    for j := 0 to High(FAttachedImgs) do
+      if SameText(FAttachedImgs[j], paths[i]) then
+      begin
+        dup := True;
+        Break;
+      end;
+    if dup then
+      Continue;
+    SetLength(FAttachedImgs, Length(FAttachedImgs) + 1);
+    FAttachedImgs[High(FAttachedImgs)] := paths[i];
+  end;
+  UpdateAttachBar;
+  if FInput.CanFocus then
+    FInput.SetFocus;
+end;
+
+procedure TMainForm.ClearAttachedImages;
+begin
+  SetLength(FAttachedImgs, 0);
+  UpdateAttachBar;
+end;
+
+procedure TMainForm.DoClearAttach(Sender: TObject);
+begin
+  ClearAttachedImages;
+  FStatusLabel.Caption := Tr('已移除待发图片', 'Attached images cleared');
+end;
+
+procedure TMainForm.DoChatChoiceOther(Sender: TObject);
+begin
+  { 三个选项都不合适时给的那条出口：输入区回来，光标直接落在输入框里 }
+  if FBottom <> nil then
+    FBottom.Visible := True;
+  if FInput.CanFocus then
+    FInput.SetFocus;
+end;
+
 procedure TMainForm.DoSend(Sender: TObject);
 var
   txt: string;
 begin
+  { 正在只读旁看别的会话：这时发出去的话会落到运行中的会话上，跟屏幕对不上 }
+  if FPeekID <> '' then
+    Exit;
   { 任务进行中：输入框照常写，回车即插话，不吞草稿也不另起线程 }
   if FBusy then
   begin
@@ -2237,9 +2731,58 @@ begin
   txt := TrimU(FInput.Lines.Text);
   if txt = '' then
     Exit;
-  FInput.Lines.Clear;
-  UpdateSendEnabled;
-  StartRun(txt);
+  { 先发、成功了再清空：没发出去（上一轮还在收尾 / 没填 Key）时草稿必须留着，
+    否则用户看到的是「按了回车、字没了、对话里也没有」 }
+  if StartRun(txt) then
+  begin
+    FInput.Lines.Clear;
+    UpdateSendEnabled;
+  end;
+end;
+
+{ 插话的「排队中」标记：插话不是立刻塞进模型的，而是等这一步的工具
+  跑完、下一轮请求发出前才接进上下文。界面上得说清楚，否则用户会以为
+  「点了插话、模型没理我」。 }
+function TMainForm.PendingInterjectHint: string;
+begin
+  Result := Tr('（排队中：等这一步的工具执行完再交给模型）',
+    '(queued: handed to the model once this step''s tools finish)');
+end;
+
+procedure TMainForm.MarkInterjectPending(bi: Integer; const txt: string);
+begin
+  if bi < 0 then
+    Exit;
+  FChat.SetBlockText(bi, txt + #10 + PendingInterjectHint);
+  FInterjectBlocks.AddObject(txt, TObject(PtrInt(bi)));
+end;
+
+{ 插话真正进上下文了：把气泡换回正式正文。
+  deliverText 为空表示「不再等交付」（强制退出 / 回合结束转下一轮），
+  此时只把标记去掉，正文保留 —— 用户写的东西不能凭空消失。 }
+procedure TMainForm.ClearInterjectPending(deliverText: string);
+var
+  i: Integer;
+begin
+  if (FInterjectBlocks = nil) or (FInterjectBlocks.Count = 0) then
+  begin
+    if TrimU(deliverText) <> '' then
+      FChat.AddUser(deliverText);
+    Exit;
+  end;
+  if TrimU(deliverText) <> '' then
+  begin
+    { 交付了一条：只有队首那条是最先被模型看到的 }
+    FChat.SetBlockText(Integer(PtrInt(FInterjectBlocks.Objects[0])), deliverText);
+    FInterjectBlocks.Delete(0);
+  end
+  else
+  begin
+    { 这一轮不会再有交付：全部退回正文，正文本身不能丢 }
+    for i := 0 to FInterjectBlocks.Count - 1 do
+      FChat.SetBlockText(Integer(PtrInt(FInterjectBlocks.Objects[i])), FInterjectBlocks[i]);
+    FInterjectBlocks.Clear;
+  end;
 end;
 
 procedure TMainForm.DoInterject;
@@ -2259,15 +2802,20 @@ begin
   end;
   FInput.Lines.Clear;
   UpdateSendEnabled;
-  FStatusLabel.Caption := Tr('插话已排队，模型下一步会看到',
-    'Interjection queued; the model will see it next step');
+  { 先画到对话区：工具还在跑的时候，用户点了插话、输入框空了、界面上却什么
+    都没有 —— 看着就像内容被吞了。气泡带「排队中」一行，等这一步的工具
+    跑完、插话真进了上下文（evInterject）再把那行去掉。 }
+  MarkInterjectPending(FChat.AddUser(txt + #10 + PendingInterjectHint), txt);
+  FStatusLabel.Caption := Tr('插话已发出，等模型这一步收尾就会看到',
+    'Interjection sent; the model will see it when this step finishes');
 end;
 
-procedure TMainForm.StartRun(const txt: string);
+function TMainForm.StartRun(const txt: string; ShowBubble: Boolean): Boolean;
 var
   a: TAgent;
-  imgs: TStrArr;
+  imgs, showImgs: TStrArr;
 begin
+  Result := False;
   if TrimU(txt) = '' then
     Exit;
   a := FApp.Hub.ActiveAgent;
@@ -2278,8 +2826,12 @@ begin
     表现是「发了没反应」。草稿留在框里，等它跑完再按回车即可。 }
   if a.Running then
   begin
-    FStatusLabel.Caption := Tr('定时任务正在这个会话里跑，等它结束再发',
-      'A scheduled task is running in this conversation; wait for it to finish');
+    if FAbortedTid <> 0 then
+      FStatusLabel.Caption := Tr('上一轮刚强制退出，后台还在收尾；结束后再发',
+        'The previous turn was force-quit and is still wrapping up; send again when it ends')
+    else
+      FStatusLabel.Caption := Tr('定时任务正在这个会话里跑，等它结束再发',
+        'A scheduled task is running in this conversation; wait for it to finish');
     Exit;
   end;
   if FApp.Prov.APIKey = '' then
@@ -2290,19 +2842,25 @@ begin
     OpenPage(dpSettings);
     Exit;
   end;
-  { 先把图片行摘出来：气泡上要标「附带 N 张图」，顺序反了就没得标 }
+  { 两次收集：附件条里挑的（选图 / 截图 / 粘贴 / 拖放），加上输入框里手写的路径 }
   CollectImages(txt, imgs);
+  imgs := MergeImages(FAttachedImgs, imgs);
+  showImgs := imgs;
   if (Length(imgs) > 0) and (not VisionUsable) then
   begin
+    { 模型看不了图也照样把缩略图画出来：用户得确认自己发了什么 }
     SetLength(imgs, 0);
-    FStatusLabel.Caption := Tr('当前模型不支持看图，图片没有发出去（路径留在正文里）',
-      'The model cannot see images; they were not sent (paths stay in the text)');
+    FStatusLabel.Caption := Tr('当前模型不支持看图，图片没有发出去（缩略图仍保留）',
+      'The model cannot see images; they were not sent (thumbnails kept)');
   end;
-  if Length(imgs) > 0 then
-    FChat.AddUser(txt + #10 + Format(Tr('［附带 %d 张图片］', '[%d image(s) attached]'),
-      [Length(imgs)]))
-  else
-    FChat.AddUser(txt);
+  if Length(showImgs) > 0 then
+    { 用户自己发的图：跟自己的气泡一起靠右 }
+    FChat.AddImages(showImgs, True);
+  { 气泡里只放用户自己写的话：图片路径行（不管是附件条来的还是手写的）都不显示。
+    ShowBubble=False 的场合：这句话在点「插话」时就画过了（回合结束后补偿跑的那一轮）。 }
+  if ShowBubble then
+    FChat.AddUser(RemoveImagePaths(txt));
+  ClearAttachedImages;
   FStreamText := '';
   FStreamReason := '';
   if FFlushTimer <> nil then
@@ -2312,6 +2870,7 @@ begin
   ResetTurnTiming;
   SetBusy(True);
   FRunThread := TRunThread.CreateRun(Self, a, txt, imgs);
+  Result := True;
 end;
 
 procedure TMainForm.StartPendingInterjects;
@@ -2333,19 +2892,105 @@ begin
       s := s + #10;
     s := s + texts[i];
   end;
-  { 没赶上的插话不丢，直接作为下一轮跑；不重建气泡，由 StartRun 统一加 }
+  { 没赶上的插话不丢，直接作为下一轮跑。气泡在点「插话」时就画过了
+    （这里把「排队中」标记去掉），所以不再补气泡（ShowBubble=False） }
   if TrimU(s) <> '' then
-    StartRun(s);
+  begin
+    ClearInterjectPending('');
+    if FInterjectBlocks <> nil then
+      FInterjectBlocks.Clear;
+    StartRun(s, False);
+  end;
 end;
 
+{ 两段式停止：
+  第一次点「停止」= 请模型在这一步收尾（工具还在跑的话得等它回来）；
+  键名随即变成「强制退出」，再点一次就不等了 —— 立刻放开界面，
+  这一轮后续事件全部丢弃，线程交给孤儿回收（它跑完自己消失）。
+  为什么要两段：很多工具调用是「差一点就完了」，直接砍掉会白跑一遍；
+  但真卡住（长命令 / 网络半死不活）时用户得有条立刻脱身的路。 }
 procedure TMainForm.DoStop(Sender: TObject);
 var
   a: TAgent;
 begin
+  if not FBusy then
+    Exit;
+  if FStopHard then
+  begin
+    ForceQuitTurn;
+    Exit;
+  end;
   a := FApp.Hub.ActiveAgent;
   if a <> nil then
     a.Stop;
-  FStatusLabel.Caption := Tr('已请求停止，等当前这一步收尾…', 'Stop requested; waiting for the current step to finish…');
+  FStopHard := True;
+  FStopBtn.Caption := Tr('强制退出', 'Force quit');
+  FStopBtn.Hint := Tr('不再等这一步，立刻退出本轮（工具可能仍在后台收尾）',
+    'Stop waiting for this step and leave the turn now (a tool may still finish in the background)');
+  FStatusLabel.Caption := Tr('已请求停止，等当前这一步收尾…（再点一次强制退出）',
+    'Stop requested; waiting for the current step… (click again to force quit)');
+end;
+
+procedure TMainForm.ForceQuitTurn;
+var
+  p: PWxEvent;
+begin
+  { 记下这条线程：它之后发来的事件全部丢掉（工具跑完还会发 tool_result / turn_done） }
+  if FRunThread <> nil then
+    FAbortedTid := FRunThread.ThreadID
+  else
+    FAbortedTid := 0;
+  { 队列里已经排好的事件统统扔掉：这一轮不要了，再往对话区里补半截文字更乱 }
+  if FLock <> nil then
+  begin
+    FLock.Enter;
+    try
+      if FEvents <> nil then
+      begin
+        while FEvents.Count > 0 do
+        begin
+          p := PWxEvent(FEvents[0]);
+          FEvents.Delete(0);
+          Dispose(p);
+        end;
+      end;
+    finally
+      FLock.Leave;
+    end;
+  end;
+  { 攒着没落的流式文字也一并丢掉，定格用时 }
+  FStreamText := '';
+  FStreamReason := '';
+  if FFlushTimer <> nil then
+    FFlushTimer.Enabled := False;
+  FThinking := False;
+  if FTurnStart <> 0 then
+  begin
+    FTurnEndMs := Integer(WxTickCount - FTurnStart);
+    if FTurnEndMs < 1 then
+      FTurnEndMs := 1;
+  end;
+  FChat.EndTurn;
+  { 线程还在跑（可能卡在工具里）：挂到孤儿上，由定时器在它真的结束后回收 }
+  if FRunThread <> nil then
+  begin
+    if FRunThread.Finished then
+      FreeAndNil(FRunThread)
+    else
+    begin
+      FOrphanThread := FRunThread;
+      FRunThread := nil;
+    end;
+  end;
+  { 这一轮被丢掉了，插话不会再交付：只把「排队中」去掉，正文留着 }
+  ClearInterjectPending('');
+  if FInterjectBlocks <> nil then
+    FInterjectBlocks.Clear;
+  FStopHard := False;
+  SetBusy(False);
+  FChat.AddNotice(Tr('已强制退出本轮。工具如果还在后台跑，结束后会自动收掉；这一步的结果不会出现在对话里。',
+    'Turn force-quit. If a tool is still running in the background it will finish and be discarded; its result will not appear here.'));
+  UpdateTimingDisplay;
 end;
 
 { =========================================================
@@ -2690,6 +3335,15 @@ procedure TMainForm.DoInputKey(Sender: TObject; var Key: Word; Shift: TShiftStat
 var
   isEnter, comp: Boolean;
 begin
+  { Ctrl+V：剪贴板里是图就先落成本地文件、路径插到输入框；
+    不拦的话 Memo 什么都不会粘（它只处理文本） }
+  if (Key = Ord('V')) and (ssCtrl in Shift) and (not (ssShift in Shift)) then
+    if TryPasteImage then
+    begin
+      Key := 0;
+      Exit;
+    end;
+
   if Key = VK_RETURN then
     isEnter := True
   else if Key = cVK_PROCESSKEY then
@@ -2760,23 +3414,101 @@ begin
   FInput.SetFocus;
 end;
 
+{ 旁看时的输入状态：只读，不能打字、不能发送（插话按钮也停用） }
+procedure TMainForm.SyncPeekInput;
+begin
+  if FPeekID <> '' then
+  begin
+    FInput.Enabled := False;
+    FSendBtn.Enabled := False;
+  end
+  else
+  begin
+    FInput.Enabled := True;
+    UpdateSendEnabled;
+  end;
+end;
+
+procedure TMainForm.DiscardPendingEvents;
+var
+  i: Integer;
+begin
+  { 这些事件属于「刚才被旁看的那个会话」。旁看结束时不放出来，是因为
+    画面已经换成另一个会话了，放出来就会画错地方；那轮的结果已经由
+    agent 的 FPersist 落到磁盘，切回去会用 RenderHistory 重画。 }
+  FLock.Enter;
+  try
+    for i := 0 to FEvents.Count - 1 do
+      Dispose(PWxEvent(FEvents[i]));
+    FEvents.Clear;
+    for i := 0 to FDeferred.Count - 1 do
+      Dispose(PWxEvent(FDeferred[i]));
+    FDeferred.Clear;
+    FUIFrozen := False;
+    FPending := 0;
+  finally
+    FLock.Leave;
+  end;
+  FStreamText := '';
+  FStreamReason := '';
+end;
+
+{ 切换会话。运行中允许「只读旁看」别的会话：运行的那一轮照跑，界面只显示
+  被点开会话的历史，输入禁用；等那一轮结束后自动落到旁看的会话上。 }
 procedure TMainForm.DoPickSession(const id: string);
+var
+  inf: TSessionInfo;
+  tid: string;
 begin
   if id = FApp.Hub.ActiveID then
+  begin
+    { 点回正在跑的会话：结束旁看，把攒着的输出放出来 }
+    if FPeekID <> '' then
+    begin
+      FPeekID := '';
+      ThawUi;
+      RefreshSessions;
+      RenderHistory;
+      SyncPeekInput;
+      RefreshState;
+      FStatusLabel.Caption := Tr('回到运行中的对话', 'Back to the running conversation');
+    end;
     Exit;
+  end;
+
   if FBusy then
   begin
-    MessageDlg(Tr('先等一下', 'One moment'),
-      Tr('这一轮还在跑，等它结束或点「停止」再切会话。',
-         'This turn is still running; wait for it or press Stop, then switch.'),
-      mtInformation, [mbOK], 0);
+    if id = FPeekID then
+      Exit;
+    { 进入旁看：先冻结实时输出（免得画到这个会话上），再画对方历史 }
+    if FPeekID = '' then
+      FreezeUi;
+    FPeekID := id;
+    RefreshSessions;      // 让侧栏高亮落到「正在查看」的会话上
+    RenderPeek(id);
+    SyncPeekInput;
+    RefreshPurpose;
+    tid := FApp.Hub.ActiveID;
+    if not SessInfoOf(tid, inf) then
+      inf.Title := tid;
+    FStatusLabel.Caption := Format(Tr(
+      '「%s」仍在运行中：这里是只读查看，不能输入；那一轮结束后会自动切到这里',
+      '"%s" is still running: this is a read-only view; it will switch here when that turn ends'),
+      [inf.Title]);
     Exit;
+  end;
+
+  if FPeekID <> '' then
+  begin
+    FPeekID := '';
+    ThawUi;
   end;
   FApp.Hub.Switch(id);
   RefreshSessions;
   RefreshState;
   RefreshPurpose;
   RenderHistory;
+  SyncPeekInput;
   FInput.SetFocus;
 end;
 
@@ -2905,12 +3637,10 @@ begin
       Exit;
     end;
     FInput.Lines.Text := newText;
-    UpdateSendEnabled;
     FInput.SelStart := Length(newText);
     FInput.SetFocus;
-    FStatusLabel.Caption := Format(
-      Tr('已插入 %d 个文件路径，按 Enter 发送', 'Inserted %d file path(s) — press Enter to send'),
-      [dlg.Files.Count]);
+    FStatusLabel.Caption := Format(Tr('已添加 %d 个文件，按 Enter 发送',
+      '%d file(s) added — press Enter to send'), [Length(paths)]);
   finally
     dlg.Free;
   end;
@@ -2970,22 +3700,11 @@ begin
     SetLength(paths, dlg.Files.Count);
     for i := 0 to dlg.Files.Count - 1 do
       paths[i] := dlg.Files[i];
-    oldText := FInput.Lines.Text;
-    newText := AppendFilePaths(oldText, paths);
-    if newText = oldText then
-    begin
-      FStatusLabel.Caption := Tr('这些图片已经在输入框里了', 'Those images are already in the box');
-      FInput.SetFocus;
-      Exit;
-    end;
-    FInput.Lines.Text := newText;
-    FInput.SelStart := Length(newText);
-    FInput.SetFocus;
-    CollectImages(newText, imgs);
-    FStatusLabel.Caption := Format(
-      Tr('已选 %d 张图片（共 %d 张），按 Enter 一起发给模型',
-         '%d image(s) picked (%d in total) — press Enter to send them along'),
-      [dlg.Files.Count, Length(imgs)]);
+    { 0.53：不再把图片路径塞进输入框（一串 C://... 很难看，也容易被误当正文），
+      改成挂到附件条上；发送时自动带上 }
+    AddAttachedImages(paths);
+    FStatusLabel.Caption := Format(Tr('已附加 %d 张图片，按 Enter 一起发给模型',
+      '%d image(s) attached — press Enter to send them along'), [Length(FAttachedImgs)]);
   finally
     dlg.Free;
   end;
@@ -3021,13 +3740,9 @@ begin
         Exit;
       end;
   end;
-  oldText := FInput.Lines.Text;
   SetLength(one, 1);
   one[0] := path;
-  newText := AppendFilePaths(oldText, one);
-  FInput.Lines.Text := newText;
-  FInput.SelStart := Length(newText);
-  FInput.SetFocus;
+  AddAttachedImages(one);
   FStatusLabel.Caption := Format(
     Tr('已截取选区（%s），按 Enter 发给模型',
        'Selection captured (%s) — press Enter to send'),
@@ -3227,6 +3942,8 @@ begin
   // 回合结束后仍在写快照的线程：结束了就顺手释放
   if (FOrphanThread <> nil) and FOrphanThread.Finished then
     FreeAndNil(FOrphanThread);
+  if FOrphanThread = nil then
+    FAbortedTid := 0;
   { 速度每 5 秒采一次，忙不忙都算：空闲时增量为 0，速度自然归 0 }
   SampleTokenSpeed;
   { 窗口拖动后两家宽度要重算：忙的时候不走 RefreshState，这里补一手 }
@@ -3413,6 +4130,9 @@ var
   p, last: PWxEvent;
   needPost: Boolean;
 begin
+  { 这一轮已经被强制退出：它的线程还在后台收尾，发回来的东西一律不要 }
+  if (FAbortedTid <> 0) and (GetCurrentThreadId = FAbortedTid) then
+    Exit;
   New(p);
   p^ := Ev;
   needPost := False;
@@ -3501,8 +4221,23 @@ begin
 
   if Ev.Kind = evInterject then
   begin
-    { 模型下一步已经能看到这句话，对话区里补一个用户气泡 }
-    FChat.AddUser(Ev.Text);
+    { 两条来路：
+      1) 工具给的图（read_image / screenshot 喂模型，show_image 只给用户看）
+         —— 先摆缩略图；带说明文字的再补一个气泡；
+      2) 用户插话 —— 气泡在点「插话」时已经画过了，这里不能再画一遍。 }
+    if Length(Ev.Images) > 0 then
+      FChat.AddImages(Ev.Images);
+    if TrimU(Ev.Text) <> '' then
+    begin
+      { 插话现在才真正进上下文（工具已跑完）：把「排队中」换成正式正文 }
+      if Length(Ev.Images) = 0 then
+        ClearInterjectPending(Ev.Text)
+      else if IsSystemCaption(Ev.Text) then
+        { 系统注记（工具图说明 / 附带 N 张图片）：左对齐灰字，别伪装成用户说的话 }
+        FChat.AddNotice(Trim(Ev.Text))
+      else
+        FChat.AddUser(Ev.Text);
+    end;
     FStatusLabel.Caption := Tr('插话已交给模型', 'Interjection delivered to the model');
     Exit;
   end;
@@ -3623,6 +4358,7 @@ begin
         FTurnEndMs := 1;
     end;
     FChat.EndTurn;
+    ApplyChoiceMode;
     // 后台线程此刻可能还在写会话快照（FPersist 在 turn_done 之后才跑）。
     // 最多等 150ms，超时就移交定时器回收：宁可晚一点释放内存，也不让界面僵住。
     if FRunThread <> nil then
@@ -3647,6 +4383,8 @@ begin
     RefreshState;
     { 最后一步之后才到的插话，这里接着跑下一轮，别让用户再按一次 }
     StartPendingInterjects;
+    { 兜底：还挂着「排队中」标记的，说明对应的插话没能交付，把标记去掉 }
+    ClearInterjectPending('');
     Exit;
   end;
 end;

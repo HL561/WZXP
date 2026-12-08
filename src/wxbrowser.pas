@@ -14,6 +14,8 @@ interface
 uses
   SysUtils, Classes, SyncObjs, fpjson, wxutil, wxjson, wxwintools;
 
+{ 设置里手填的浏览器 exe 路径（空串 = 自动探测：固定目录 → 注册表 App Paths） }
+procedure SetBrowserOverride(const path: string);
 { 本机是否有 Chromium 内核浏览器（有才把 browser_* 工具挂进工具表） }
 function BrowserAvailable: Boolean;
 { 探测到的浏览器 exe 全路径，空串表示没有 }
@@ -109,6 +111,8 @@ var
   GBrowserLock: SyncObjs.TCriticalSection;
   GBrowserSess: TBrowserSession;
   GBrowserProbed: Boolean;
+  { 设置里手填的浏览器路径（空 = 自动探测） }
+  GBrowserOverride: string;
   GBrowserExe: string;
   GBrowserRawLast: RawByteString;
 
@@ -839,10 +843,28 @@ function BrowserEngine: string;
 begin
   if not GBrowserProbed then
   begin
-    GBrowserExe := FindBrowser;
+    { 设置里手填的路径优先：填了但文件不在就退回自动探测，不让用户卡在一个
+      写错的路径上（配置里保留，改对了下次生效） }
+    if (GBrowserOverride <> '') and FileExistsU(GBrowserOverride) then
+      GBrowserExe := GBrowserOverride
+    else
+      GBrowserExe := FindBrowser;
     GBrowserProbed := True;
   end;
   Result := GBrowserExe;
+end;
+
+procedure SetBrowserOverride(const path: string);
+var
+  p: string;
+begin
+  p := TrimU(path);
+  if GBrowserOverride = p then
+    Exit;
+  GBrowserOverride := p;
+  { 换了指定路径就重探一次：已经在跑的浏览器会话不受影响，下次启动才用它 }
+  GBrowserProbed := False;
+  GBrowserExe := '';
 end;
 
 function BrowserAvailable: Boolean;
@@ -1279,7 +1301,40 @@ begin
   Result := SpawnDetached(Exe, args, proc);
 end;
 
-function TrySession(const Exe, DataDir: string; Port: Integer; Headless: Boolean): TBrowserSession;
+{ 上一次没退干净的浏览器会在 profile 目录里留下 SingletonLock 之类的锁，
+  新进程一起来就自己退掉，调试端口自然永远不开 —— 表现就是「20 秒内没有
+  打开调试端口」。启动前先清一遍这些锁。 }
+procedure CleanBrowserLocks(const dir: string);
+const
+  names: array[0..3] of string = ('SingletonLock', 'SingletonCookie',
+    'SingletonSocket', 'lockfile');
+var
+  i: Integer;
+  n: string;
+begin
+  for i := Low(names) to High(names) do
+  begin
+    n := PathJoin(dir, names[i]);
+    try
+      if FileExistsU(n) then
+        SysUtils.DeleteFile(n);
+    except
+      { 锁被占用就跳过；真占用的话端口探测会失败，错误信息照样能给出来 }
+    end;
+  end;
+end;
+
+{ 进程还在不在（不阻塞） }
+function ProcAlive(const proc: TProcessInformation): Boolean;
+begin
+  Result := False;
+  if proc.hProcess = 0 then
+    Exit;
+  Result := Windows.WaitForSingleObject(proc.hProcess, 0) = WAIT_TIMEOUT;
+end;
+
+function TrySession(const Exe, DataDir: string; Port: Integer; Headless: Boolean;
+  TimeoutMS: Integer; out why: string): TBrowserSession;
 var
   proc: TProcessInformation;
   s: TBrowserSession;
@@ -1294,8 +1349,14 @@ begin
   s.FProc := proc;
   s.FHasProc := True;
   s.FHeadless := Headless;
-  if not s.WaitReady(20000) then
+  if not s.WaitReady(TimeoutMS) then
   begin
+    { 分清两种失败：进程已经退出（多半被杀软拦了、或 profile 被占用），
+      还是进程活着但端口一直没响应（老版本浏览器 / 端口异常） }
+    if ProcAlive(proc) then
+      why := Format('进程还在，但 %d 毫秒内调试端口没响应', [TimeoutMS])
+    else
+      why := Format('浏览器进程启动后立即退出（%d 毫秒内端口未打开）', [TimeoutMS]);
     s.Close;
     s.Free;
     Exit;
@@ -1308,6 +1369,7 @@ var
   exe, dataDir: string;
   port: Integer;
   s: TBrowserSession;
+  why: string;
 begin
   Result := nil;
   ErrText := '';
@@ -1337,12 +1399,16 @@ begin
       ErrText := '9222 起 20 个端口都被占用，无法启动调试端口';
       Exit;
     end;
-    s := TrySession(exe, dataDir, port, Headless);
+    { 冷启动（首次拉起 Edge + 杀软扫描）常常超过 20 秒，给到 45 秒；
+      退回有头的第二次再给 30 秒。启动前清掉上次残留的 profile 锁。 }
+    CleanBrowserLocks(dataDir);
+    s := TrySession(exe, dataDir, port, Headless, 45000, why);
     if (s = nil) and Headless then
-      s := TrySession(exe, dataDir, port, False);   // 老版本不认 --headless=new，退回有头
+      s := TrySession(exe, dataDir, port, False, 30000, why);  // 老版本不认 --headless=new，退回有头
     if s = nil then
     begin
-      ErrText := '浏览器在 20 秒内没有打开调试端口（可能被杀软拦截，或浏览器版本过低）';
+      ErrText := '浏览器没能打开调试端口：' + why +
+        '。可以试试：关掉所有 Chrome/Edge 窗口后重试，或把杀毒软件对该浏览器的拦截放开';
       Exit;
     end;
     GBrowserSess := s;
@@ -1573,7 +1639,8 @@ end;
 function BrowserShotTool(const argsJSON, workDir: string; out err: string): string;
 var
   o: TJSONObject;
-  path, full, wd: string;
+  path, full, wd, e: string;
+  renamed: Boolean;
   fullPage: Boolean;
   p: TJSONObject;
   res: string;
@@ -1643,6 +1710,19 @@ begin
       wd := GetCurrentDir;
     full := PathJoin(wd, full);
   end;
+  { CDP 的 Page.captureScreenshot 这里固定成 JPEG（format=jpeg），但模型常常
+    自己传 path=xxx.png。原样写下去就是「叫 png 的 JPEG」，read_image / 缩略图
+    按后缀挑解码器时会报 Wrong image format。内容既然定了，扩展名就得跟着改。 }
+  renamed := False;
+  if full <> '' then
+  begin
+    e := LowerU(ExtractFileExt(full));
+    if (e <> '.jpg') and (e <> '.jpeg') then
+    begin
+      full := ChangeFileExt(full, '.jpg');
+      renamed := True;
+    end;
+  end;
   try
     fs := TFileStream.Create(full, fmCreate);
     try
@@ -1659,6 +1739,8 @@ begin
     end;
   end;
   Result := Format('截图已保存: %s（%s）', [full, HumanBytes(Length(bin))]);
+  if renamed then
+    Result := Result + '（浏览器截图固定为 JPEG，扩展名已改为 .jpg）';
 end;
 
 initialization

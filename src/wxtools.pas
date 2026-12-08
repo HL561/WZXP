@@ -38,6 +38,13 @@ type
     FMemo: TMemoStore;
     FEnv: TSystemEnv;
     FPendImages: TStrArr;
+    { 与 FPendImages 一一对应的来源（'screenshot' / 'read_image'）：
+      界面要不要把这张图摆进对话区，由用户的两个开关决定，
+      而开关是按工具分的，所以来源必须跟着图一起传出去。 }
+    FPendKinds: TStrArr;
+    { 「只给用户看」的图片：show_image 用它。跟 FPendImages 分开 ——
+      那些是喂给模型看的，这些只画在对话区，不进上下文。 }
+    FPendShow: TStrArr;
     function HasVBS: Boolean;
     function HasPS: Boolean;
     function HasPy: Boolean;
@@ -67,7 +74,9 @@ type
       工具返回值只能是字符串，装不下图片；走 tool 消息塞 data URI 又会
       破坏 OpenAI 协议（tool 角色的 content 必须是纯文本）。所以另开一条道：
       agent 在工具结果之后补一条带图的 user 消息，模型下一步就看到了。 }
-    procedure PendImage(const path: string);
+    procedure PendImage(const path: string; const kind: string);
+    function ShowImageTool(const argsJSON: string; out err: string): string;
+    procedure PendShowImage(const path: string);
   public
     constructor Create;
     destructor Destroy; override;
@@ -84,6 +93,10 @@ type
     procedure SetWorkDirSafe(const d: string);
     { 取走待发图片（取完即清空）。没有就返回空数组。 }
     function TakePendingImages: TStrArr;
+    { 同上，顺带把每张图的来源带出来（顺序与返回值一致） }
+    function TakePendingImagesEx(out kinds: TStrArr): TStrArr;
+    { 取走 show_image 攒下的、只给用户看的图片 }
+    function TakeShownImages: TStrArr;
     function Clone(const aWorkDir: string): TRegistry;
 
     function Defs: TJSONArray;
@@ -304,6 +317,25 @@ begin
 
   { 视觉工具只在「开关打开 + 当前模型不是明确不支持看图」时才注册。
     模型换回来之后 Defs 每步重新生成，工具自己就回来了，不用重启。 }
+  { 给用户看的图：跟「模型能不能看图」无关 —— 模型可能跑个脚本画了张图、
+    导出了张扫描件，只要想把结果摆给用户看就该能用。 }
+  Result.Add(MakeTool('show_image',
+    Tr('把本机图片显示给用户看（对话区里以缩略图出现，点开是原图）。' +
+       '一次可以给多张：paths 传数组，或 path 传单个（两个都给就按顺序一起显示）。' +
+       '这只是给你和用户之间的展示，不会把图片塞进你自己的上下文；' +
+       '要让自己也能看到图请用 read_image。' +
+       '常用于：脚本画出的图表、生成/导出的图片、需要指给用户看的结果。',
+       'Show local images to the user (thumbnails in the conversation; click opens the original). ' +
+       'Several at once: pass an array in paths, or a single one in path (both are shown, in order). ' +
+       'This is display-only and does not add the images to your own context - use read_image ' +
+       'if you need to see them yourself. Handy for charts produced by a script, exported images, ' +
+       'or any result you want the user to look at.'),
+    '{"type":"object","properties":{' +
+    '"paths":{"type":"array","items":{"type":"string"},' +
+    '"description":"图片文件路径数组（可相对工作目录），png / jpg / jpeg / gif / bmp；一次最多 12 张"},' +
+    '"path":{"type":"string","description":"单张图片路径；和 paths 同时给时一起显示"},' +
+    '"caption":{"type":"string","description":"可选。一句话说明这些图是什么，会跟在缩略图后面显示"}},"required":[]}'));
+
   if VisionUsable then
   begin
     Result.Add(MakeTool('screenshot',
@@ -440,6 +472,7 @@ begin
   Add1('proc_list', Tr('枚举进程（Win32 API，按内存降序）', 'List processes (Win32 API, by memory)'), True);
   Add1('reg_read', Tr('读取注册表键的子键与值', 'Read registry subkeys and values'), True);
   Add1('disk_usage', Tr('磁盘容量与目录占用统计', 'Disk capacity and folder usage'), True);
+  Add1('show_image', Tr('把图片显示给用户看（不进模型上下文）', 'Show an image to the user (not into the model context)'), True);
   if VisionUsable then
   begin
     Add1('screenshot', Tr('截屏（整屏 / 窗口 / 区域）直接给模型看', 'Screenshot (screen / window / region) for the model to see'), True);
@@ -506,7 +539,8 @@ begin
     (name = 'memory_add') or (name = 'memory_list') or
     (name = 'memo_add') or (name = 'memo_list') or
     (name = 'proc_list') or (name = 'reg_read') or (name = 'disk_usage') or
-    (name = 'browser_text') or (name = 'screenshot') or (name = 'read_image');
+    (name = 'browser_text') or (name = 'screenshot') or (name = 'read_image') or
+    (name = 'show_image');
 end;
 
 // -------------------------------------------------------------------- 执行
@@ -600,6 +634,8 @@ begin
     Result := ScreenshotTool(argsJSON, err)
   else if name = 'read_image' then
     Result := ReadImageTool(argsJSON, err)
+  else if name = 'show_image' then
+    Result := ShowImageTool(argsJSON, err)
   else
     err := '未知工具: ' + name;
 end;
@@ -1334,7 +1370,7 @@ end;
 
 // ------------------------------------------------------------------ 视觉工具
 
-procedure TRegistry.PendImage(const path: string);
+procedure TRegistry.PendImage(const path: string; const kind: string);
 var
   n: Integer;
 begin
@@ -1345,6 +1381,8 @@ begin
     n := Length(FPendImages);
     SetLength(FPendImages, n + 1);
     FPendImages[n] := path;
+    SetLength(FPendKinds, n + 1);
+    FPendKinds[n] := kind;
   finally
     FLock.Leave;
   end;
@@ -1356,8 +1394,155 @@ begin
   try
     Result := FPendImages;
     FPendImages := nil;
+    FPendKinds := nil;
   finally
     FLock.Leave;
+  end;
+end;
+
+function TRegistry.TakePendingImagesEx(out kinds: TStrArr): TStrArr;
+begin
+  FLock.Enter;
+  try
+    Result := FPendImages;
+    kinds := FPendKinds;
+    FPendImages := nil;
+    FPendKinds := nil;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TRegistry.PendShowImage(const path: string);
+var
+  n: Integer;
+begin
+  if TrimU(path) = '' then
+    Exit;
+  FLock.Enter;
+  try
+    n := Length(FPendShow);
+    SetLength(FPendShow, n + 1);
+    FPendShow[n] := path;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TRegistry.TakeShownImages: TStrArr;
+begin
+  FLock.Enter;
+  try
+    Result := FPendShow;
+    FPendShow := nil;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+{ show_image：只登记要显示的图，正文什么都不改。
+  这里刻意不校验尺寸 / 不压缩 —— 图片只画在界面里，不上行，没必要为 token 省。 }
+{ show_image：只登记要显示的图，正文什么都不改。
+  支持一批（paths 数组 + 可选的 path），一次最多 cMaxShow 张 —— 再多就
+  变成刷屏了，而且缩略图本身也排不下。这里刻意不校验尺寸、不压缩：
+  图只画在界面里，不上行，没必要为 token 省。 }
+function TRegistry.ShowImageTool(const argsJSON: string; out err: string): string;
+const
+  cMaxShow = 12;
+var
+  o: TJSONObject;
+  arr: TJSONArray;
+  one, path, caption, bad: string;
+  i, j, n, skipped: Integer;
+  list, clean: TStrArr;
+  dup: Boolean;
+begin
+  Result := '';
+  err := '';
+  o := ArgsObj(argsJSON);
+  try
+    path := TrimU(JStr(o, 'path'));
+    caption := JStr(o, 'caption');
+    arr := JArr(o, 'paths');
+    SetLength(list, 0);
+
+    if path <> '' then
+    begin
+      SetLength(list, 1);
+      list[0] := path;
+    end;
+
+    if arr <> nil then
+      for i := 0 to arr.Count - 1 do
+      begin
+        one := TrimU(arr.Items[i].AsString);
+        if one = '' then
+          Continue;
+        SetLength(list, Length(list) + 1);
+        list[High(list)] := one;
+      end;
+
+    { 同一张给了两次就只显示一次 }
+    SetLength(clean, 0);
+    for i := 0 to High(list) do
+    begin
+      dup := False;
+      for j := 0 to High(clean) do
+        if SameText(clean[j], list[i]) then
+        begin
+          dup := True;
+          Break;
+        end;
+      if not dup then
+      begin
+        SetLength(clean, Length(clean) + 1);
+        clean[High(clean)] := list[i];
+      end;
+    end;
+
+    if Length(clean) = 0 then
+    begin
+      err := Tr('paths / path 至少要给一张图', 'Provide at least one image in paths or path');
+      Exit;
+    end;
+
+    n := 0;
+    skipped := 0;
+    bad := '';
+    for i := 0 to High(clean) do
+    begin
+      if n >= cMaxShow then
+        Break;
+      if (not FileExistsU(clean[i])) or (not IsImageFile(clean[i])) then
+      begin
+        Inc(skipped);
+        if bad <> '' then
+          bad := bad + '; ';
+        bad := bad + clean[i];
+        Continue;
+      end;
+      PendShowImage(clean[i]);
+      Inc(n);
+    end;
+
+    if n = 0 then
+    begin
+      err := Tr('没有可显示的图片（不存在或不是 png / jpg / jpeg / gif / bmp）：',
+        'No displayable image (missing, or not png / jpg / jpeg / gif / bmp): ') + bad;
+      Exit;
+    end;
+
+    Result := Format(Tr('已在对话里显示给用户 %d 张图片', 'Shown to the user: %d image(s)'), [n]);
+    if Length(clean) > cMaxShow then
+      Result := Result + Format(Tr('（另有 %d 张超出单次上限 %d，未显示）',
+        ' (%d more exceeded the per-call limit of %d and were not shown)'),
+        [Length(clean) - cMaxShow, cMaxShow]);
+    if skipped > 0 then
+      Result := Result + #10 + Tr('跳过（不存在或格式不支持）：', 'Skipped (missing or unsupported): ') + bad;
+    if TrimU(caption) <> '' then
+      Result := Result + #10 + Tr('说明：', 'Caption: ') + caption;
+  finally
+    o.Free;
   end;
 end;
 
@@ -1392,7 +1577,7 @@ begin
     err := shotErr;
     Exit;
   end;
-  PendImage(path);
+  PendImage(path, 'screenshot');
   Result := Format(Tr('截图已就绪：%s（%s）。图片已附在本轮对话里，你下一步就能看到，不需要再调用读图工具。',
     'Screenshot ready: %s (%s). It is attached to this turn; you will see it in your next step, no need to call an image tool.'),
     [path, HumanKB(FileSizeU(path))]);
@@ -1445,7 +1630,7 @@ begin
     err := vErr;
     Exit;
   end;
-  PendImage(path);
+  PendImage(path, 'read_image');
   Result := Format(Tr('已把图片交给模型：%s（%d×%d，%s，%s；原图 %s）',
     'Image handed to the model: %s (%dx%d, %s, %s; original %s)'),
     [path, w, h, mime, HumanKB(nb), HumanKB(rawSize)]);

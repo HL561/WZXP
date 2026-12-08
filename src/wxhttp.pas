@@ -57,6 +57,10 @@ var
 var
   GTlsModeInit: Boolean = False;
 
+{ 只放宽「证书过期」(12037) 这一种错误：技能市场访问腾讯 SkillHub 时用
+  （那边证书已过期）。按线程生效，不会波及同进程里别的请求。 }
+procedure SetAllowExpiredCert(b: Boolean);
+
 function HttpRequest(const Method, URL, ExtraHeaders: string;
   const Body: RawByteString; Sink: TStreamSink): THttpOutcome;
 function HttpPostJSON(const URL, ExtraHeaders, Body: string): THttpOutcome;
@@ -74,6 +78,15 @@ function TlsBridgeWanted: Boolean;
 function OsMajorVersion: DWORD;
 
 implementation
+
+threadvar
+  { 只为「证书过期」开的口子，见 interface 里的 SetAllowExpiredCert }
+  GAllowExpiredCert: Boolean;
+
+procedure SetAllowExpiredCert(b: Boolean);
+begin
+  GAllowExpiredCert := b;
+end;
 
 const
   AGENT = 'Mozilla/5.0 (compatible; wzx/1.0)';
@@ -672,7 +685,9 @@ begin
           { 证书类错误：放宽校验再发一次。
             WinInet 没有「换信任库」的接口，只能这样；但只在证书错误时放宽，
             DNS/超时/断网之类照旧直接报错，不做无意义重试。 }
-          if u.Secure and HttpsRelaxedFallback and IsCertErrorCode(errCode) then
+          if u.Secure and (HttpsRelaxedFallback or
+            ((errCode = 12037) and GAllowExpiredCert)) and
+            IsCertErrorCode(errCode) then
           begin
             secFlags := SECURITY_FLAG_IGNORE_UNKNOWN_CA or
               SECURITY_FLAG_IGNORE_CERT_CN_INVALID or

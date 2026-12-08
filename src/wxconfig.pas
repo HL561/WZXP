@@ -89,6 +89,9 @@ type
     Lang: string;
     { 上次选中的会话 ID。重启后按它恢复，找不到（被删了/换了机器）才退回最新的一个 }
     LastSession: string;
+    { 浏览器 exe 的手动指定路径。空 = 自动探测（固定目录 → 注册表 App Paths）。
+      给精简系统或装在不常见位置的情况留一个口子 }
+    BrowserExe: string;
     { 左侧栏是否显示（默认显示）。收起后主区能多出 245px，状态记在配置里，
       下次启动还是收起的样子 }
     SidebarVisible: TOptBool;
@@ -119,6 +122,11 @@ type
       自动判断总有判错的时候（新模型、私有部署改了名字、网关自建），
       这条是给用户的出口：不用等程序升级，改一个字就能用。 }
     ImageVision: string;
+    { 工具拿到的图要不要摆进对话区（配置 image.show_screenshot / show_read_image）。
+      默认都关：图主要是喂给模型的，界面上再摊一排只会占地方；
+      想看的时候单独打开，两个开关分开是因为「截图」和「读图」的频次差很多。 }
+    ImageShowShot: TOptBool;
+    ImageShowRead: TOptBool;
   end;
 
 function NewOptBool(b: Boolean): TOptBool;
@@ -202,6 +210,7 @@ begin
   Result.ChatFontSize := 0;
   Result.Lang := '';
   Result.LastSession := '';
+  Result.BrowserExe := '';
   Result.SidebarVisible.Set_ := False;
   Result.SidebarVisible.Val := True;
   Result.KeepInTray.Set_ := False;
@@ -231,6 +240,10 @@ begin
   { 0 = 「没配」，取默认 300KB。真写进文件的 0 也会被当成默认值 }
   Result.ImageMaxKB := 0;
   Result.ImageVision := '';
+  Result.ImageShowShot.Set_ := False;
+  Result.ImageShowShot.Val := False;
+  Result.ImageShowRead.Set_ := False;
+  Result.ImageShowRead.Val := False;
 end;
 
 function NewDefaultConfig: TConfigFile;
@@ -487,6 +500,8 @@ begin
       cfg.Lang := JStr(o, 'ui_lang');
     if HasKey(o, 'last_session') then
       cfg.LastSession := TrimU(JStr(o, 'last_session'));
+    if HasKey(o, 'browser_exe') then
+      cfg.BrowserExe := TrimU(JStr(o, 'browser_exe'));
     { ui_sidebar 缺省 = 显示；只有显式写了 false 才收起 }
     if HasKey(o, 'ui_sidebar') then
       cfg.SidebarVisible := NewOptBool(JBool(o, 'ui_sidebar', True));
@@ -615,6 +630,10 @@ begin
         cfg.ImageMaxKB := JInt(sub, 'max_kb', 0);
       if HasKey(sub, 'vision') then
         cfg.ImageVision := JStr(sub, 'vision');
+      if HasKey(sub, 'show_screenshot') then
+        cfg.ImageShowShot := NewOptBool(JBool(sub, 'show_screenshot', False));
+      if HasKey(sub, 'show_read_image') then
+        cfg.ImageShowRead := NewOptBool(JBool(sub, 'show_read_image', False));
     end;
 
     sub := JObj(o, 'mcp');
@@ -773,6 +792,11 @@ begin
       SetStr(root, 'last_session', cfg.LastSession)
     else if root.Find('last_session') <> nil then
       root.Delete('last_session');
+    { 浏览器路径同理：空串删键，回到自动探测 }
+    if cfg.BrowserExe <> '' then
+      SetStr(root, 'browser_exe', cfg.BrowserExe)
+    else if root.Find('browser_exe') <> nil then
+      root.Delete('browser_exe');
     if cfg.ReadOnly.Set_ then
       SetBool(root, 'read_only', cfg.ReadOnly.Val);
     { 侧栏可见性：只在用户真的切过之后才写，没切过就保持默认（显示） }
@@ -869,8 +893,12 @@ begin
       SetBool(sub, 'enabled', cfg.MemoryEnabled.Val);
     if cfg.AutoMemo.Set_ then
       SetBool(sub, 'auto_log', cfg.AutoMemo.Val);
+    { 这一项已经没有界面开关了，只能在配置文件里改；所以无论有没有被设置过
+      都要写出来 —— 否则配置文件重建后找不到这个键，用户根本无从下手 }
     if cfg.MemoOnDemand.Set_ then
-      SetBool(sub, 'on_demand', cfg.MemoOnDemand.Val);
+      SetBool(sub, 'on_demand', cfg.MemoOnDemand.Val)
+    else
+      SetBool(sub, 'on_demand', True);
 
     sub := SubObj(root, 'approval');
     if cfg.Approval.Set_ then
@@ -896,6 +924,11 @@ begin
     { 只有用户手动指派过才写：'auto' 相当于没配，不写反而更干净 }
     if TrimU(cfg.ImageVision) <> '' then
       SetStr(sub, 'vision', LowerU(TrimU(cfg.ImageVision)));
+    { 这两个不像别的开关那样「改过才写」：设置页里没有它们，用户只能改文件，
+      文件里没有这一行就等于「这功能不存在」。所以始终写出来（值取默认 false），
+      让人能看见、能改。 }
+    SetBool(sub, 'show_screenshot', OptBoolOf(cfg.ImageShowShot, False));
+    SetBool(sub, 'show_read_image', OptBoolOf(cfg.ImageShowRead, False));
 
     sub := SubObj(root, 'mcp');
     if cfg.MCPEnabled.Set_ then
