@@ -143,15 +143,17 @@ begin
   Result := t;
 end;
 
-{ 取出前两段的数值。解析不了返回 False。 }
-function ParseVer(const s: string; out maj, mnr: Integer): Boolean;
+{ 取出前两段：主版本号给整数，次版本号保留**数字串**（去掉前导零）。
+  次版本号不能直接转整数比较 —— 那样 0.52 > 0.6，而版本号本意是 0.6 = 0.60。
+  解析不了返回 False。 }
+function ParseVer(const s: string; out maj: Integer; out mnr: string): Boolean;
 var
   v, a, b: string;
-  p, q: Integer;
+  p, q, n: Integer;
 begin
   Result := False;
   maj := 0;
-  mnr := 0;
+  mnr := '';
   v := VersionOfTag(s);
   if v = '' then
     Exit;
@@ -162,12 +164,16 @@ begin
   q := Pos('.', b);
   if q > 0 then
     b := Copy(b, 1, q - 1);
-  Result := TryStrToInt(a, maj) and TryStrToInt(b, mnr);
+  Result := TryStrToInt(a, maj) and TryStrToInt(b, n);
+  if Result then
+    mnr := IntToStr(n);      // 统一去掉前导零：0.06 与 0.6 等价
 end;
 
 function VersionNewer(const Remote, Local: string): Boolean;
 var
-  rm, rn, lm, ln: Integer;
+  rm, lm: Integer;
+  rn, ln: string;
+  n: Integer;
 begin
   Result := False;
   if not ParseVer(Remote, rm, rn) then
@@ -175,9 +181,17 @@ begin
   if not ParseVer(Local, lm, ln) then
     Exit;
   if rm <> lm then
-    Result := rm > lm
-  else
-    Result := rn > ln;
+    Exit(rm > lm);
+  { 次版本号按「右边补零到等长」再比：0.6 补成 0.60，于是 0.60 > 0.52。
+    直接比整数会得到 52 > 6，程序就会把人往旧版本上「升级」。 }
+  n := Length(rn);
+  if Length(ln) > n then
+    n := Length(ln);
+  while Length(rn) < n do
+    rn := rn + '0';
+  while Length(ln) < n do
+    ln := ln + '0';
+  Result := rn > ln;
 end;
 
 { 从 tags 接口的响应里挑最大的版本号。格式不认识就返回空串。 }

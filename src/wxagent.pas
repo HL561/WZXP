@@ -2121,6 +2121,9 @@ var
   cfg: TGuardConfig;
   g: TTurnGuard;
   maxSteps, step, blocked, i: Integer;
+  { blocked 有两种来源：参数不是合法 JSON、重复调用被闸掉。
+    以前都按“重复”处理，界面就出现“检测到同一工具被反复调用”这种误导提示 }
+  nBadArgs, nRepeat, argsFailSteps: Integer;
   defs: TJSONArray;
   res: TProviderResult;
   notes: TStrArr;
@@ -2329,6 +2332,8 @@ begin
             end;
 
             blocked := 0;
+            nBadArgs := 0;
+            nRepeat := 0;
             for i := 0 to High(res.ToolCalls) do
             begin
               tc := res.ToolCalls[i];
@@ -2345,6 +2350,7 @@ begin
               if badArgs[i] then
               begin
                 Inc(blocked);
+                Inc(nBadArgs);
                 note := Format(Tr('这次调用的参数不是合法 JSON（收到的是：%s）。' +
                   '请重新调用 %s，把参数写成完整的 JSON 对象，例如 {"path":"..."}。',
                   'The arguments were not valid JSON (received: %s). ' +
@@ -2370,6 +2376,7 @@ begin
               if verdict = gvBlock then
               begin
                 Inc(blocked);
+                Inc(nRepeat);
                 ev := EmptyEvent(evToolResult);
                 ev.HasTool := True;
                 ev.Tool.ID := tc.ID;
@@ -2475,9 +2482,26 @@ begin
 
             if (Length(res.ToolCalls) > 0) and (blocked = Length(res.ToolCalls)) then
             begin
+              { 全是「参数不是合法 JSON」：这不是重复调用，也不该立刻结束整轮 ——
+                模型多半只是没把大段内容转义好，给它一次改正的机会 }
+              if (nBadArgs > 0) and (nRepeat = 0) then
+              begin
+                Inc(argsFailSteps);
+                if argsFailSteps < 2 then
+                begin
+                  SendEvent(EventNotice(Tr('工具参数不是合法 JSON，已请模型重新组织参数',
+                    'Tool arguments were not valid JSON; asked the model to retry')));
+                  Inc(step);
+                  Continue;
+                end;
+                SoftLandLocked('工具参数连续两次不是合法 JSON，没法执行',
+                  'Tool arguments were not valid JSON twice in a row');
+                Exit;
+              end;
               SoftLandLocked('检测到同一工具被反复调用', 'The same tool was called repeatedly');
               Exit;
             end;
+            argsFailSteps := 0;
 
             if Stopped then
             begin
