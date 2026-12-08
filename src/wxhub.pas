@@ -17,7 +17,7 @@ uses
 const
   memoBaseSubdir = '.wzxp/memo';
   memoLegacySubdir = '.wzx/memo';   // 改名前的老目录，只在读取时回落
-  versionText = '0.6';
+  versionText = '0.60';
 
 type
   { 一个会话槽：自己的工具注册表、工作目录、摘要记忆、Agent }
