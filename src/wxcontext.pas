@@ -9,12 +9,14 @@ unit wxcontext;
 interface
 
 uses
-  SysUtils, Classes, fpjson, wxutil, wxtypes;
+  SysUtils, Classes, fpjson, wxutil, wxtypes, wxi18n;
 
 const
+  { 触发折叠的用量线：可用预算的 80%（只在回合收尾时检查，不提前折） }
   ctxFoldAt = 80;
-  ctxFoldTarget = 50;
   ctxMinKeep = 4;
+  { 同一回合最多折几次：防「每折一次只掉一点」的长回合反复发压缩请求 }
+  ctxFoldPerTurn = 5;
   maxFoldRounds = 16;
   foldClip = 60;
   ctxReserveMax = 16384;
@@ -234,27 +236,30 @@ end;
 
 function FoldedCountOf(const s: string): Integer;
 var
-  i, j, n, digits: Integer;
-  rest: string;
+  i, n, digits: Integer;
+  head: string;
   c: Char;
 begin
   Result := 0;
-  i := Pos('较早的 ', s);
-  if i = 0 then
-    Exit;
-  rest := Copy(s, i + Length('较早的 '), Length(s));
-  j := Pos(' 条消息', rest);
-  if j = 0 then
-    Exit;
+  { 抬头里唯一的数字就是「折了多少条」。以前按「较早的 N 条消息」逐字匹配，
+    换语言 / 改措辞 / 空格不同都会静默返回 0（侧栏累计数于是往回缩）。
+    现在只看第一行里的第一段数字，措辞和语言都不影响。 }
+  head := s;
+  i := Pos(#10, head);
+  if i > 0 then
+    head := Copy(head, 1, i - 1);
   n := 0;
   digits := 0;
-  for i := 1 to j - 1 do
+  for i := 1 to Length(head) do
   begin
-    c := rest[i];
-    if (c < '0') or (c > '9') then
-      Exit(0);
-    n := n * 10 + (Ord(c) - Ord('0'));
-    Inc(digits);
+    c := head[i];
+    if (c >= '0') and (c <= '9') then
+    begin
+      n := n * 10 + (Ord(c) - Ord('0'));
+      Inc(digits);
+    end
+    else if digits > 0 then
+      Break;
   end;
   if digits = 0 then
     Exit;
@@ -263,10 +268,12 @@ end;
 
 function FoldModeOf(const s: string): TFoldMode;
 begin
-  if LowerCase(TrimU(s)) = 'model' then
-    Result := fmModel
+  { 默认（空串）以及任何认不出来的值都按「模型压缩」：摘要由模型写，
+    细节和结论保得住，本地摘要只是把原文碎片拼起来 }
+  if LowerCase(TrimU(s)) = 'local' then
+    Result := fmLocal
   else
-    Result := fmLocal;
+    Result := fmModel;
 end;
 
 function FoldModeKey(m: TFoldMode): string;
@@ -292,11 +299,15 @@ function FoldHeadFor(total: Integer; byModel: Boolean): string;
 begin
   if total < 1 then
     total := 1;
-  Result := foldSummaryHead + Format(' 为控制上下文长度，较早的 %d 条消息已被折叠为下面的要点。',
+  { 抬头要两种语言都有：以前写死中文，英文界面里这条摘要也是中文，
+    FoldedCountOf 又只认中文，等于埋了个静默归零的坑 }
+  Result := foldSummaryHead + Format(Tr(' 为控制上下文长度，较早的 %d 条消息已被折叠为下面的要点。',
+    ' The earliest %d messages were folded into the key points below to keep the context short.'),
     [total]);
   if byModel then
-    Result := Result + '（由模型压缩整理）';
-  Result := Result + '原文完整保存在本机会话存档 archive.jsonl 中。'#10;
+    Result := Result + Tr('（由模型压缩整理）', ' (compressed by the model)');
+  Result := Result + Tr('原文完整保存在本机会话存档 archive.jsonl 中。',
+    ' The originals are kept in this machine''s session archive archive.jsonl.') + #10;
 end;
 
 function FoldTranscript(const msgs: TMessageArr; clip: Integer): string;

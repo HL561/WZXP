@@ -40,6 +40,14 @@ type
     ElapsedMs: Integer;
   end;
 
+  { 一条插话：用户在工具还在跑的时候发的话，可以带图片 }
+  TInterjectMsg = record
+    Text: string;
+    Images: TStrArr;
+  end;
+  TInterjectArr = array of TInterjectMsg;
+  PInterjectMsg = ^TInterjectMsg;
+
   TWxEvent = record
     Kind: string;
     Text: string;
@@ -53,6 +61,9 @@ type
     Err: string;
     { 0.53：工具刚拿到的图片（读图 / 截图工具），界面据此摆缩略图 }
     Images: TStrArr;
+    { 这条 evInterject 其实是用户插话（不是工具给的图）。界面据此决定：
+      缩略图与气泡在点「插话」时已经画过了，这里只把「排队中」去掉 }
+    FromUser: Boolean;
   end;
 
   { 回放历史用的精简消息 }
@@ -116,7 +127,8 @@ type
     { 插话队列：界面线程随时写，Run 线程在每一步开头取。
       不能复用 FMu —— 一轮全程被 Run 持着，界面插话会直接卡死。 }
     FInterjectMu: SyncObjs.TCriticalSection;
-    FInterjects: TStringList;
+    { 插话队列：元素是 PInterjectMsg（文字 + 图片），由本对象负责释放 }
+    FInterjects: TList;
 
     FMemo: TMemoStore;
     { 每轮结束自动往本会话摘要里追加一行「问了什么 / 答了什么」。
@@ -196,11 +208,16 @@ type
     FPendFoldSet: Boolean;
     FPendFoldMode: TFoldMode;
     FPendFoldPct: Integer;
+    { 同一回合里最多折几次：只折摘要的空转会被前面的判断拦住，但「每折一次
+      只掉一点」的长回合仍可能折很多次，留个上限免得一轮里烧掉几十次压缩请求 }
+    FFoldsThisTurn: Integer;
 
     { 必须在持着 FMu 的时候调 }
     procedure ConsumePending;
     { 在持 FMu 的 Run 线程里调：把界面插的话接进本轮消息、发事件、落盘 }
     procedure ConsumeInterjectsLocked(soloOn: Boolean);
+    { 释放插话队列里的记录（调用方持有 FInterjectMu） }
+    procedure FreeInterjectsLocked;
     { 把 screenshot / read_image 攒下的图片补成一条带图的 user 消息。
       为什么要另起一条消息：OpenAI 协议里图片只能出现在 user 消息的 content
       数组里，tool 消息的 content 必须是纯文本 —— 直接塞给 tool 消息，
@@ -328,9 +345,11 @@ type
     function Stopped: Boolean;
 
     { 对话任务进行中插话。返回 False = 这一轮已经结束（调用方按普通新消息处理） }
-    function Interject(const text: string): Boolean;
+    { 插话：text 里的图片路径会跟着这条 user 消息一起进上下文；
+      images 为空就是纯文字插话 }
+    function Interject(const text: string; const images: TStrArr): Boolean;
     { 取走没来得及在当前轮消费的插话，交给界面续成下一轮 }
-    function TakeInterjects(out texts: TStrArr): Boolean;
+    function TakeInterjects(out items: TInterjectArr): Boolean;
 
     { images 是界面附上来的图片本地路径（可为空）。空数组就是老行为。 }
     procedure Run(const userText: string; Emit: TWxEmit; const images: TStrArr = nil);
@@ -388,6 +407,9 @@ begin
   Result.Ctx.Trimmed := 0;
   Result.Ctx.Percent := 0;
   Result.Err := '';
+  { 动态数组字段不清会带着栈上的垃圾，界面 Length(Ev.Images) 就会乱跳 }
+  Result.Images := nil;
+  Result.FromUser := False;
 end;
 
 function EventNotice(const text: string): TWxEvent;
@@ -443,7 +465,7 @@ begin
   FMu := SyncObjs.TCriticalSection.Create;
   FRunMu := SyncObjs.TCriticalSection.Create;
   FInterjectMu := SyncObjs.TCriticalSection.Create;
-  FInterjects := TStringList.Create;
+  FInterjects := TList.Create;
   FPendMu := SyncObjs.TCriticalSection.Create;
   FRunning := False;
   FCancelling := False;
@@ -454,6 +476,7 @@ begin
   { 默认本地摘要：不额外发请求、不花钱。Hub 按配置覆盖（fold_mode=model）。 }
   FFoldMode := fmLocal;
   FFoldPct := ctxFoldPctDef;
+  FFoldsThisTurn := 0;
   FUsage := EmptyUsage;
   FSnapUsage := EmptyUsage;
   SetLength(FMsgs, 0);
@@ -482,6 +505,7 @@ begin
     FPendMemoNew := nil;
   end;
   FPendMu.Free;
+  FreeInterjectsLocked;
   FInterjects.Free;
   FInterjectMu.Free;
   FMu.Free;
@@ -783,14 +807,31 @@ begin
   end;
 end;
 
-function TAgent.Interject(const text: string): Boolean;
+procedure TAgent.FreeInterjectsLocked;
+var
+  i: Integer;
+  p: PInterjectMsg;
+begin
+  for i := 0 to FInterjects.Count - 1 do
+  begin
+    p := PInterjectMsg(FInterjects[i]);
+    { 记录里带 string / 动态数组，Dispose 会走终结表；对 nil 走终结表会解引用，
+      取队列时已经把指针置空，这里必须判空，否则后台线程直接 Access violation }
+    if p <> nil then
+      Dispose(p);
+    FInterjects[i] := nil;
+  end;
+  FInterjects.Clear;
+end;
+
+function TAgent.Interject(const text: string; const images: TStrArr): Boolean;
 var
   t: string;
+  p: PInterjectMsg;
+  i: Integer;
 begin
   Result := False;
   t := TrimU(text);
-  if t = '' then
-    Exit;
   FRunMu.Enter;
   try
     if not FRunning then
@@ -798,28 +839,51 @@ begin
   finally
     FRunMu.Leave;
   end;
+  New(p);
+  p^.Text := t;
+  p^.Images := nil;
+  for i := 0 to High(images) do
+    if TrimU(images[i]) <> '' then
+    begin
+      SetLength(p^.Images, Length(p^.Images) + 1);
+      p^.Images[High(p^.Images)] := images[i];
+    end;
+  { 纯图插话是允许的：只要带了图就能进队列；两样都空才丢 }
+  if (t = '') and (Length(p^.Images) = 0) then
+  begin
+    Dispose(p);
+    Exit;
+  end;
   FInterjectMu.Enter;
   try
-    FInterjects.Add(t);
+    FInterjects.Add(p);
     Result := True;
   finally
     FInterjectMu.Leave;
   end;
 end;
 
-function TAgent.TakeInterjects(out texts: TStrArr): Boolean;
+function TAgent.TakeInterjects(out items: TInterjectArr): Boolean;
 var
   i: Integer;
+  p: PInterjectMsg;
 begin
-  texts := nil;
+  items := nil;
   FInterjectMu.Enter;
   try
     Result := FInterjects.Count > 0;
     if not Result then
       Exit;
-    SetLength(texts, FInterjects.Count);
+    SetLength(items, FInterjects.Count);
     for i := 0 to FInterjects.Count - 1 do
-      texts[i] := FInterjects[i];
+    begin
+      p := PInterjectMsg(FInterjects[i]);
+      if p = nil then
+        Continue;
+      items[i] := p^;          // 记录按值拷走（数组/字符串引用计数 +1）
+      Dispose(p);              // 队列那份立刻释放，items 手里还有引用
+      FInterjects[i] := nil;
+    end;
     FInterjects.Clear;
   finally
     FInterjectMu.Leave;
@@ -828,17 +892,25 @@ end;
 
 procedure TAgent.ConsumeInterjectsLocked(soloOn: Boolean);
 var
-  texts: TStrArr;
-  i: Integer;
+  items: TInterjectArr;
+  i, k: Integer;
   ev: TWxEvent;
+  m: TMessage;
 begin
-  if not TakeInterjects(texts) then
+  if not TakeInterjects(items) then
     Exit;
-  for i := 0 to High(texts) do
+  for i := 0 to High(items) do
   begin
-    AddMessage(FMsgs, NewMessage(RoleUser, texts[i]));
+    { 图片跟文字同一条 user 消息：模型看到的顺序和用户发的一致 }
+    m := NewMessage(RoleUser, items[i].Text);
+    for k := 0 to High(items[i].Images) do
+      AttachImage(m, items[i].Images[k]);
+    AddMessage(FMsgs, m);
     ev := EmptyEvent(evInterject);
-    ev.Text := texts[i];
+    ev.Text := items[i].Text;
+    ev.FromUser := True;
+    if Length(items[i].Images) > 0 then
+      ev.Images := items[i].Images;
     SendEvent(ev);
   end;
   PersistStepLocked(soloOn);
@@ -1500,6 +1572,30 @@ begin
     Result := FSnapCtx;
 end;
 
+{ 折叠循环用的目标值是「折完保留多少 token」，不是折掉多少：循环从尾巴
+  往前攒，攒到这个数就切，剩下的 [1..cut) 全部折掉。所以比例 pct 表示
+  「折掉 pct%」，保留的就是 (100-pct)%。
+
+  以前这里写的是 total×pct，等于「保留 70%」——设 70% 实际只折 30%，
+  和设置的本意正好相反。另外超过可用预算（>100%）时，按比例折完可能还超，
+  此时把保留量压到「预算的一半」以下，一次折到位，不必再走硬裁剪。 }
+function FoldKeepBudgetOf(total, usable: Integer; pct: Integer): Int64;
+var
+  cap: Int64;
+begin
+  if pct < 0 then pct := 0;
+  if pct > 100 then pct := 100;
+  Result := Int64(total) * (100 - pct) div 100;
+  if (usable > 0) and (Int64(total) > Int64(usable)) then
+  begin
+    cap := Int64(usable) div 2;
+    if Result > cap then
+      Result := cap;
+  end;
+  if Result < 0 then
+    Result := 0;
+end;
+
 function TAgent.PTok(n: Integer): Integer;
 begin
   if n <= 0 then
@@ -1543,8 +1639,10 @@ begin
   end;
   UsableWindowFor(win, usable, reserve);
 
-  { total 可达千万级，total*100 会溢出 32 位 Integer，先转 Int64 再比 }
-  if Int64(total) * 100 > Int64(usable) * ctxFoldAt then
+  { total 可达千万级，total*100 会溢出 32 位 Integer，先转 Int64 再比。
+    同轮最多折 ctxFoldPerTurn 次，超了就不再试（剩下的交给硬裁剪 / 提示） }
+  if (Int64(total) * 100 > Int64(usable) * ctxFoldAt) and
+     (FFoldsThisTurn < ctxFoldPerTurn) then
   begin
     ok := False;
     if FFoldMode = fmModel then
@@ -1554,6 +1652,7 @@ begin
       ok := CompactByModelLocked(toolTokens, total, dropped, before, after, foldErr);
       if ok and (dropped > 0) then
       begin
+        Inc(FFoldsThisTurn);
         SetLength(notes, Length(notes) + 1);
         notes[High(notes)] := Format(
           Tr('上下文接近上限，已请模型把最早的 %d 条消息压缩成摘要（约 %d → %d tokens），摘要已拼在本轮上下文开头；原文仍保存在本机 archive.jsonl 中。',
@@ -1567,6 +1666,7 @@ begin
       ok := CompactLocked(toolTokens, total, dropped, before, after) and (dropped > 0);
       if ok then
       begin
+        Inc(FFoldsThisTurn);
         SetLength(notes, Length(notes) + 1);
         if foldErr <> '' then
           notes[High(notes)] := Format(
@@ -1616,6 +1716,12 @@ begin
       Tr('当前上下文约 %d tokens，已超出可用预算 %d（窗口 %d − 预留输出 %d），本次请求仍可能被服务端拒绝：', 'Current context is about %d tokens, over the usable budget %d (window %d - reserved output %d). The server may still reject this request: ') +
       Tr('请在「设置 → 上下文窗口」核对模型真实窗口，或开新对话、调小单条工具输出。', 'check the real window under Settings > Context window, start a new chat, or shrink individual tool output.'),
       [total, usable, win, reserve]);
+    { 折叠和裁剪都没能减少任何消息（只剩摘要 + 最近几条）：把原因说清楚，
+      免得用户看到「一直在折却没效果」 }
+    if dropped = 0 then
+      notes[High(notes)] := notes[High(notes)] +
+        Tr('（这次没有可折叠/可丢弃的普通消息：剩下的只有摘要和最近几条，折叠不会再有收益。）',
+          ' (Nothing left to fold or drop: only the summary and the last few messages remain, so folding again would not help.)');
   end;
   FLastEst := FUsedTokens;
   Result := notes;
@@ -1624,9 +1730,10 @@ end;
 function TAgent.HardTrimLocked(toolTokens, limit: Integer;
   out dropped, before, after: Integer): Boolean;
 var
-  i, cut, base, n: Integer;
+  i, cut, base, n, startIdx, keepCnt, k: Integer;
   suffix: array of Integer;
   trimmed, newMsgs: TMessageArr;
+  keepSummary: Boolean;
 begin
   Result := False;
   dropped := 0;
@@ -1647,8 +1754,18 @@ begin
     Exit;
   end;
 
+  { 折叠摘要（FMsgs[1]）绝不能当普通旧消息裁掉：它是长期记忆，裁掉之后
+    模型忘了任务要点，摘要里的累计条数也会跟着归零，下次折叠就从本批条数
+    重新数（表现是「已折叠 84 条」→「4 条」这种往回缩）。所以裁剪从 2 开始。 }
+  keepSummary := (n > 1) and (FMsgs[1].Role = RoleUser) and
+    IsFoldSummary(FMsgs[1].Content);
+  if keepSummary then
+    startIdx := 2
+  else
+    startIdx := 1;
+
   cut := 0;
-  for i := 1 to n - 1 do
+  for i := startIdx to n - 1 do
   begin
     if FMsgs[i].Role <> RoleUser then
       Continue;
@@ -1658,13 +1775,13 @@ begin
     if base + suffix[i] <= limit then
       Break;
   end;
-  if cut <= 1 then
+  if (cut <= startIdx) or (cut >= n) then
   begin
     after := before;
     Exit;
   end;
 
-  trimmed := SliceMsgs(FMsgs, 1, cut);
+  trimmed := SliceMsgs(FMsgs, startIdx, cut);
   if Length(trimmed) = 0 then
   begin
     after := before;
@@ -1673,13 +1790,29 @@ begin
   if Assigned(FArchive) and (FID <> '') then
     FArchive(FID, trimmed);
 
-  SetLength(newMsgs, 1 + (n - cut));
+  keepCnt := 0;
+  if keepSummary then
+    keepCnt := 1;
+  SetLength(newMsgs, 1 + keepCnt + (n - cut));
   newMsgs[0] := FMsgs[0];
+  k := 1;
+  if keepSummary then
+  begin
+    newMsgs[k] := FMsgs[1];
+    Inc(k);
+  end;
   for i := cut to n - 1 do
-    newMsgs[1 + i - cut] := FMsgs[i];
+  begin
+    newMsgs[k] := FMsgs[i];
+    Inc(k);
+  end;
   FMsgs := newMsgs;
   after := base + suffix[cut];
+  if keepSummary then
+    Inc(after, PTok(MsgTokens(FMsgs[1])));
   FUsedTokens := after;
+  { 裁完重新数一遍：万一历史上摘要已经被裁过，界面上的累计条数也得跟事实一致 }
+  RestoreFoldStatsLocked;
   dropped := Length(trimmed);
   Result := True;
 end;
@@ -1687,7 +1820,9 @@ end;
 function TAgent.CompactLocked(toolTokens, floorTok: Integer;
   out dropped, before, after: Integer): Boolean;
 var
-  usable, reserve, base, total, target, cut, keep, sum, i, n: Integer;
+  usable, reserve, base, total, cut, keep, i, n, localTotal: Integer;
+  target, sum, msgBudget: Int64;
+  broke: Boolean;
   foldedMsgs, kept, newMsgs: TMessageArr;
   summary: string;
   foldMsg: TMessage;
@@ -1702,6 +1837,8 @@ begin
   total := base;
   for i := 1 to n - 1 do
     Inc(total, PTok(MsgTokens(FMsgs[i])));
+  { 本地口径单独留一份：增益判断要同口径比，不能拿服务端的 before 减本地的 after }
+  localTotal := total;
   if floorTok > total then
     total := floorTok;            // 本地估算偏低：按服务端实测值判阈值
   before := total;
@@ -1717,21 +1854,42 @@ begin
     Exit;
   end;
 
-  target := usable * ctxFoldTarget div 100;
+  { 保留量 = 当前用量 × (100−pct)%；折掉的正好是 pct%（以前按窗口算，
+    设 70% 会把 80% 的上下文一刀切到 10%，看着像折多了） }
+  target := FoldKeepBudgetOf(total, usable, SanitizeFoldPct(FFoldPct));
+  { 保留预算里先扣掉固定开销（system + 工具定义），剩下的才是留给消息的部分。
+    以前 sum 直接从 base 起算，等于把固定开销重复算一遍保留量，base 一大就
+    折过头（系统提示 + 一堆工具定义能吃掉一半预算）。 }
+  msgBudget := target - base;
+  if msgBudget < 0 then
+    msgBudget := 0;
   cut := 0;
   keep := 0;
-  sum := base;
+  sum := 0;
+  broke := False;
   for i := n - 1 downto 1 do
   begin
-    if (sum + PTok(MsgTokens(FMsgs[i])) > target) and (keep >= ctxMinKeep) then
+    if (sum + PTok(MsgTokens(FMsgs[i])) > msgBudget) and (keep >= ctxMinKeep) then
+    begin
+      broke := True;
       Break;
+    end;
     Inc(sum, PTok(MsgTokens(FMsgs[i])));
     Inc(keep);
     cut := i;
   end;
-  if (cut <= 1) and (n > ctxMinKeep + 1) then
-    cut := n - ctxMinKeep;
-  while (cut > 1) and ((cut >= n) or (FMsgs[cut].Role <> RoleUser)) do
+  { 没触发 break = 所有消息都塞得进保留预算：本来就不用折。以前这里会退回
+    「留 4 条」的兜底，把好好的上下文一次性折光。 }
+  if not broke then
+  begin
+    after := total;
+    Exit;
+  end;
+  { 切点只要求「不要落在 tool 上」：kept 以工具结果开头，接口会把它当成
+    无主调用直接拒掉。以前要求必须落在 user 上，可长工具循环里 user 极稀疏
+    （这个会话 676 条只有 36 条 user），切点会一路退到 2，只剩摘要可折 ——
+    表现就是「明明能折掉一大半，却怎么也折不动」。assistant 或 user 都能收。 }
+  while (cut > 1) and (cut < n) and (FMsgs[cut].Role = RoleTool) do
     Dec(cut);
   if (cut <= 1) or (cut >= n) then
   begin
@@ -1745,6 +1903,12 @@ begin
     after := total;
     Exit;
   end;
+  { 只剩摘要能折：折了等于没折（同一份摘要再压一遍），这种空转一次都不该发 }
+  if (Length(foldedMsgs) = 1) and IsFoldSummary(foldedMsgs[0].Content) then
+  begin
+    after := total;
+    Exit;
+  end;
   summary := FoldSummary(foldedMsgs);
 
   kept := SliceMsgs(FMsgs, cut, n);
@@ -1752,7 +1916,7 @@ begin
     PTok(MsgTokens(NewMessage(RoleUser, summary)));
   for i := 0 to High(kept) do
     Inc(after, PTok(MsgTokens(kept[i])));
-  if after >= before - Int64(before) * ctxFoldMinGain div 100 then
+  if after >= localTotal - Int64(localTotal) * ctxFoldMinGain div 100 then
   begin
     after := total;
     Exit;
@@ -1790,7 +1954,9 @@ end;
 function TAgent.CompactByModelLocked(toolTokens, floorTok: Integer;
   out dropped, before, after: Integer; out err: string): Boolean;
 var
-  usable, reserve, base, total, target, cut, keep, sum, i, n, totalMsg: Integer;
+  usable, reserve, base, total, cut, keep, i, n, totalMsg, localTotal: Integer;
+  target, sum, msgBudget: Int64;
+  broke: Boolean;
   foldedMsgs, kept, newMsgs, req: TMessageArr;
   summary, body, transcript, sysPrompt, ask: string;
   res: TProviderResult;
@@ -1817,8 +1983,9 @@ begin
   total := base;
   for i := 1 to n - 1 do
     Inc(total, PTok(MsgTokens(FMsgs[i])));
+  localTotal := total;
   if floorTok > total then
-    total := floorTok;
+    total := floorTok;            // 服务端实测更大时只用于判触发，不参与增益比较
   before := total;
   FUsedTokens := total;
   if (usable <= 0) or (n <= 2) then
@@ -1833,21 +2000,41 @@ begin
   end;
 
   { 折掉哪一段：从尾巴往前攒够 FFoldPct，至少留 ctxMinKeep 条 }
-  target := usable * SanitizeFoldPct(FFoldPct) div 100;
+  { 与本地摘要同一条公式（保留 (100−pct)%），两条路的切点必须一致 }
+  target := FoldKeepBudgetOf(total, usable, SanitizeFoldPct(FFoldPct));
+  { 保留预算里先扣掉固定开销（system + 工具定义），剩下的才是留给消息的部分。
+    以前 sum 直接从 base 起算，等于把固定开销重复算一遍保留量，base 一大就
+    折过头（系统提示 + 一堆工具定义能吃掉一半预算）。 }
+  msgBudget := target - base;
+  if msgBudget < 0 then
+    msgBudget := 0;
   cut := 0;
   keep := 0;
-  sum := base;
+  sum := 0;
+  broke := False;
   for i := n - 1 downto 1 do
   begin
-    if (sum + PTok(MsgTokens(FMsgs[i])) > target) and (keep >= ctxMinKeep) then
+    if (sum + PTok(MsgTokens(FMsgs[i])) > msgBudget) and (keep >= ctxMinKeep) then
+    begin
+      broke := True;
       Break;
+    end;
     Inc(sum, PTok(MsgTokens(FMsgs[i])));
     Inc(keep);
     cut := i;
   end;
-  if (cut <= 1) and (n > ctxMinKeep + 1) then
-    cut := n - ctxMinKeep;
-  while (cut > 1) and ((cut >= n) or (FMsgs[cut].Role <> RoleUser)) do
+  { 没触发 break = 所有消息都塞得进保留预算：本来就不用折。以前这里会退回
+    「留 4 条」的兜底，把好好的上下文一次性折光。 }
+  if not broke then
+  begin
+    after := total;
+    Exit;
+  end;
+  { 切点只要求「不要落在 tool 上」：kept 以工具结果开头，接口会把它当成
+    无主调用直接拒掉。以前要求必须落在 user 上，可长工具循环里 user 极稀疏
+    （这个会话 676 条只有 36 条 user），切点会一路退到 2，只剩摘要可折 ——
+    表现就是「明明能折掉一大半，却怎么也折不动」。assistant 或 user 都能收。 }
+  while (cut > 1) and (cut < n) and (FMsgs[cut].Role = RoleTool) do
     Dec(cut);
   if (cut <= 1) or (cut >= n) then
   begin
@@ -1857,6 +2044,13 @@ begin
 
   foldedMsgs := SliceMsgs(FMsgs, 1, cut);
   if Length(foldedMsgs) = 0 then
+  begin
+    after := total;
+    Exit;
+  end;
+  { 只剩摘要能折：模型只是把同一份摘要重写一遍，白花一次请求 —— 直接放弃，
+    交给上层去提示「窗口偏小」或做硬裁剪 }
+  if (Length(foldedMsgs) = 1) and IsFoldSummary(foldedMsgs[0].Content) then
   begin
     after := total;
     Exit;
@@ -1946,7 +2140,7 @@ begin
     PTok(MsgTokens(NewMessage(RoleUser, summary)));
   for i := 0 to High(kept) do
     Inc(after, PTok(MsgTokens(kept[i])));
-  if after >= before then
+  if after >= localTotal then
   begin
     { 摘要比原文还长（窗口极小或模型不听话）：这次折叠没有意义，交回本地摘要 }
     err := Tr('模型摘要没有比原文更短', 'The model summary was not shorter than the original');
@@ -2149,6 +2343,7 @@ begin
   try
     FEmit := Emit;
     FTurnDone := False;
+    FFoldsThisTurn := 0;
     // 上一轮还没跑起来的时候改的设置（见 FPend* 注释）在这一轮开头生效
     ConsumePending;
     FRunMu.Enter;

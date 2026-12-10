@@ -66,7 +66,7 @@ type
     { 单轮 token 上限（绝对值）：0 = 不设，按「窗口 × TokenPct%」算 }
     TurnCap: Integer;
     { 上下文折叠方式：'local' = 本地摘要（默认，老行为），'model' = 先让模型
-      压缩汇总再一次性折叠。空串按 local 处理，见 wxcontext.FoldModeOf。 }
+      压缩汇总再一次性折叠。空串按 model 处理，见 wxcontext.FoldModeOf。 }
     FoldMode: string;
     { 推理强度。空串 = 不往请求体里加 reasoning_effort，走服务端默认；
       low / medium / high 等值原样透传，网关不认就由它自己报错。 }

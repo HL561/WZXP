@@ -1019,8 +1019,8 @@ begin
 
   NewLabel(sb, Tr('折叠比例（%）', 'Fold ratio (%)'), lblX, YOf(i) + 4, clDim);
   MakeOptCombo(FFoldPct, cFoldPctOpts, 100, True);
-  NewLabel(sb, Tr('触发时一次性折掉多少；摘要会拼在折叠后第一轮的上下文开头',
-    'How much is folded at once; the summary leads the context right after the fold'),
+  NewLabel(sb, Tr('触发时折掉当前上下文的百分之多少；摘要会拼在折叠后第一轮的上下文开头',
+    'Share of the current context folded at once; the summary leads the context right after the fold'),
     fldX + 110, YOf(i) + 4, clDim);
   Inc(i);
 

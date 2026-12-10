@@ -360,11 +360,16 @@ type
     function PendingInterjectHint: string;
     procedure MarkInterjectPending(bi: Integer; const txt: string);
     procedure ClearInterjectPending(deliverText: string);
+    { 交付一条插话：纯图插话的正文为空，不能走 ClearInterjectPending 的
+      「空串 = 全部退回」分支，这里只摘掉队首那条的「排队中」 }
+    procedure DeliverInterjectPending(const deliverText: string);
     { 回合结束后，把没来得及消费的插话自动续成下一轮 }
     procedure StartPendingInterjects;
     { 发起一轮对话。返回 False 表示没发出去（上一轮还在收尾 / 没填 Key），
       调用方要据此把草稿留在输入框里 —— 先清空再调用会让人以为消息被吞了 }
-    function StartRun(const txt: string; ShowBubble: Boolean = True): Boolean;
+    { DrawImages=False 时不画缩略图：插话那条路的图在点「插话」时已经画过 }
+    function StartRun(const txt: string; ShowBubble: Boolean = True;
+      DrawImages: Boolean = True): Boolean;
     { 定时任务：20 秒看一次表，到点的逐个执行 }
     procedure OnSchedTick(Sender: TObject);
     { 返回空串 = 已提交；否则是一句「为什么没跑」的原因（设置页「立即执行」要显示） }
@@ -2221,7 +2226,9 @@ end;
 procedure TMainForm.UpdateSendEnabled;
 begin
   if FSendBtn <> nil then
-    FSendBtn.Enabled := (FPeekID = '') and (TrimU(FInput.Lines.Text) <> '');
+    { 只有图片也可以发送 / 插话：附件条里有东西就算有内容 }
+    FSendBtn.Enabled := (FPeekID = '') and
+      ((TrimU(FInput.Lines.Text) <> '') or (Length(FAttachedImgs) > 0));
 end;
 
 procedure TMainForm.DoInputChange(Sender: TObject);
@@ -2666,6 +2673,8 @@ begin
       '%d image(s) attached · click to remove'), [Length(FAttachedImgs)])
   else
     FAttachLbl.Caption := '';
+  { 只挂了图、没打字时发送键也要亮：否则纯图插话/纯图发送根本点不了 }
+  UpdateSendEnabled;
 end;
 
 procedure TMainForm.AddAttachedImages(const paths: TStrArr);
@@ -2760,6 +2769,21 @@ end;
 { 插话真正进上下文了：把气泡换回正式正文。
   deliverText 为空表示「不再等交付」（强制退出 / 回合结束转下一轮），
   此时只把标记去掉，正文保留 —— 用户写的东西不能凭空消失。 }
+procedure TMainForm.DeliverInterjectPending(const deliverText: string);
+var
+  bi: Integer;
+begin
+  if (FInterjectBlocks = nil) or (FInterjectBlocks.Count = 0) then
+    Exit;
+  bi := Integer(PtrInt(FInterjectBlocks.Objects[0]));
+  if TrimU(deliverText) <> '' then
+    FChat.SetBlockText(bi, deliverText)
+  else
+    { 纯图插话：恢复原来的显示文本（「〔图片〕」），只去掉「排队中」那行 }
+    FChat.SetBlockText(bi, FInterjectBlocks[0]);
+  FInterjectBlocks.Delete(0);
+end;
+
 procedure TMainForm.ClearInterjectPending(deliverText: string);
 var
   i: Integer;
@@ -2787,36 +2811,63 @@ end;
 
 procedure TMainForm.DoInterject;
 var
-  txt: string;
+  txt, shown: string;
   a: TAgent;
+  imgs, extra: TStrArr;
 begin
   txt := TrimU(FInput.Lines.Text);
-  if txt = '' then
+  { 附件条里的图 + 输入框手写的路径，跟正式发送走同一套收集 }
+  CollectImages(txt, extra);
+  imgs := MergeImages(FAttachedImgs, extra);
+  if (txt = '') and (Length(imgs) = 0) then
     Exit;
+  if (Length(imgs) > 0) and (not VisionUsable) then
+  begin
+    SetLength(imgs, 0);
+    if txt = '' then
+    begin
+      FStatusLabel.Caption := Tr('当前模型不支持看图，这张图没法发出去',
+        'The model cannot see images; this one cannot be sent');
+      Exit;
+    end;
+    FStatusLabel.Caption := Tr('当前模型不支持看图，图片没有随插话发出',
+      'The model cannot see images; they were not sent with the interjection');
+  end;
   a := FApp.Hub.ActiveAgent;
-  if (a = nil) or (not a.Interject(txt)) then
+  if (a = nil) or (not a.Interject(txt, imgs)) then
   begin
     FStatusLabel.Caption := Tr('这一轮刚结束，按回车作为新消息发送',
       'This turn just finished; press Enter to send it as a new message');
     Exit;
   end;
   FInput.Lines.Clear;
+  ClearAttachedImages;
   UpdateSendEnabled;
+  { 用户自己发的图：跟自己的气泡一起靠右，画在气泡上方 }
+  if Length(imgs) > 0 then
+    FChat.AddImages(imgs, True);
   { 先画到对话区：工具还在跑的时候，用户点了插话、输入框空了、界面上却什么
     都没有 —— 看着就像内容被吞了。气泡带「排队中」一行，等这一步的工具
     跑完、插话真进了上下文（evInterject）再把那行去掉。 }
-  MarkInterjectPending(FChat.AddUser(txt + #10 + PendingInterjectHint), txt);
+  { 纯图插话没有正文：气泡里放一个占位，否则是个空框 }
+  if txt = '' then
+    shown := Tr('〔图片〕', '[image]')
+  else
+    shown := txt;
+  MarkInterjectPending(FChat.AddUser(shown + #10 + PendingInterjectHint), shown);
   FStatusLabel.Caption := Tr('插话已发出，等模型这一步收尾就会看到',
     'Interjection sent; the model will see it when this step finishes');
 end;
 
-function TMainForm.StartRun(const txt: string; ShowBubble: Boolean): Boolean;
+function TMainForm.StartRun(const txt: string; ShowBubble: Boolean;
+  DrawImages: Boolean = True): Boolean;
 var
   a: TAgent;
   imgs, showImgs: TStrArr;
 begin
   Result := False;
-  if TrimU(txt) = '' then
+  { 纯图也能发：没有正文但有附件，就是让模型直接看图 }
+  if (TrimU(txt) = '') and (Length(FAttachedImgs) = 0) then
     Exit;
   a := FApp.Hub.ActiveAgent;
   if a = nil then
@@ -2853,13 +2904,18 @@ begin
     FStatusLabel.Caption := Tr('当前模型不支持看图，图片没有发出去（缩略图仍保留）',
       'The model cannot see images; they were not sent (thumbnails kept)');
   end;
-  if Length(showImgs) > 0 then
+  if (Length(showImgs) > 0) and DrawImages then
     { 用户自己发的图：跟自己的气泡一起靠右 }
     FChat.AddImages(showImgs, True);
   { 气泡里只放用户自己写的话：图片路径行（不管是附件条来的还是手写的）都不显示。
     ShowBubble=False 的场合：这句话在点「插话」时就画过了（回合结束后补偿跑的那一轮）。 }
   if ShowBubble then
-    FChat.AddUser(RemoveImagePaths(txt));
+  begin
+    if TrimU(txt) = '' then
+      FChat.AddUser(Tr('〔图片〕', '[image]'))
+    else
+      FChat.AddUser(RemoveImagePaths(txt));
+  end;
   ClearAttachedImages;
   FStreamText := '';
   FStreamReason := '';
@@ -2876,30 +2932,41 @@ end;
 procedure TMainForm.StartPendingInterjects;
 var
   a: TAgent;
-  texts: TStrArr;
+  items: TInterjectArr;
   s: string;
-  i: Integer;
+  i, k: Integer;
+  imgs: TStrArr;
 begin
   a := FApp.Hub.ActiveAgent;
   if a = nil then
     Exit;
-  if not a.TakeInterjects(texts) then
+  if not a.TakeInterjects(items) then
     Exit;
   s := '';
-  for i := 0 to High(texts) do
+  imgs := nil;
+  for i := 0 to High(items) do
   begin
     if s <> '' then
       s := s + #10;
-    s := s + texts[i];
+    s := s + items[i].Text;
+    for k := 0 to High(items[i].Images) do
+    begin
+      SetLength(imgs, Length(imgs) + 1);
+      imgs[High(imgs)] := items[i].Images[k];
+    end;
   end;
   { 没赶上的插话不丢，直接作为下一轮跑。气泡在点「插话」时就画过了
     （这里把「排队中」标记去掉），所以不再补气泡（ShowBubble=False） }
-  if TrimU(s) <> '' then
+  if (TrimU(s) <> '') or (Length(imgs) > 0) then
   begin
     ClearInterjectPending('');
     if FInterjectBlocks <> nil then
       FInterjectBlocks.Clear;
-    StartRun(s, False);
+    { 图片跟着这一轮走：塞进附件条，StartRun 会按正常流程合并、按能力决定发不发 }
+    if Length(imgs) > 0 then
+      AddAttachedImages(imgs);
+    { 点「插话」时缩略图已经画过，这里只补发送，不再画第二遍 }
+    StartRun(s, False, Length(imgs) = 0);
   end;
 end;
 
@@ -4221,6 +4288,14 @@ begin
 
   if Ev.Kind = evInterject then
   begin
+    { 先处理「用户插话」这一路：气泡和缩略图在点「插话」时就画过了，
+      这里再画就是重影，只需把「排队中」那行去掉 }
+    if Ev.FromUser then
+    begin
+      DeliverInterjectPending(Ev.Text);
+      FStatusLabel.Caption := Tr('插话已交给模型', 'Interjection delivered to the model');
+      Exit;
+    end;
     { 两条来路：
       1) 工具给的图（read_image / screenshot 喂模型，show_image 只给用户看）
          —— 先摆缩略图；带说明文字的再补一个气泡；
