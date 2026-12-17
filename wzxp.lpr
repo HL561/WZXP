@@ -57,7 +57,9 @@ begin
     else if Copy(arg, 1, 13) = '--memory-dir=' then
       opt.MemoryDir := Copy(arg, 14, MaxInt)
     else if Copy(arg, 1, 6) = '--mcp=' then
-      opt.MCPPath := Copy(arg, 7, MaxInt);
+      opt.MCPPath := Copy(arg, 7, MaxInt)
+    else if arg = '--tls-relaxed' then
+      opt.TlsRelaxed := True;
   end;
 
   RunApp(opt);

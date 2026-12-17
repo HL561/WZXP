@@ -1249,10 +1249,23 @@ begin
     begin
       BridgeNoticed := True;
       if Assigned(Emit) then
-        Emit('notice',
-          Tr('本次请求经本机 TLS 桥（wxtlsbridge.exe）转发：XP 的 schannel 在握手阶段就会失败，', 'This request went through the local TLS bridge (wxtlsbridge.exe): schannel on XP fails during the handshake. ') +
-          Tr('桥改用 Go 的 TLS 栈并内置根证书做完整校验，没有放宽任何验证。', 'The bridge uses Go''s TLS stack with bundled root certificates and full verification; nothing was relaxed. ') +
-          Tr('桥随程序自动启动，空闲 15 分钟后自退。', 'It starts with the app and exits after 15 minutes idle.'));
+      begin
+        if HttpsRelaxedFallback then
+          { 已开 tls_relaxed，但本机走了桥：桥是完整校验，参数这次没用到。
+            不说明的话用户会以为放宽生效了、或者以为参数没生效。 }
+          Emit('notice',
+            Tr('本次请求经本机 TLS 桥（wxtlsbridge.exe）转发并完成完整校验。', 'This request went through the local TLS bridge (wxtlsbridge.exe) with full verification. ') +
+            Tr('已开启 tls_relaxed，但当前系统优先走桥（XP/2003 默认走桥；Win7～8.1 在直连失败后切桥）且桥连接成功，', 'tls_relaxed is on, but this system prefers the bridge (always on XP/2003; after a failed direct connection on Win7–8.1) and the bridge succeeded, so ') +
+            Tr('本次没有放宽证书校验；只有直连且桥不可用时才会忽略证书错误。', 'certificate checks were NOT relaxed this time; they are ignored only when not bridged and the bridge is unavailable.'))
+        else if TlsBridgeWanted then
+          Emit('notice',
+            Tr('本次请求经本机 TLS 桥（wxtlsbridge.exe）转发：XP/2003 等旧系统的 schannel 太旧，HTTPS 默认直接走桥。', 'This request went through the local TLS bridge (wxtlsbridge.exe): on XP/2003 and similar old systems schannel is too old, so HTTPS goes through the bridge by default. ') +
+            Tr('桥改用 Go 的 TLS 栈并内置根证书做完整校验，没有放宽任何验证。桥随程序自动启动，空闲 15 分钟后自退。', 'The bridge uses Go''s TLS stack with bundled root certificates and full verification; nothing was relaxed. It starts with the app and exits after 15 minutes idle.'))
+        else
+          Emit('notice',
+            Tr('本次请求经本机 TLS 桥（wxtlsbridge.exe）转发：直连在连接/握手阶段失败，已自动改用桥重试。', 'This request went through the local TLS bridge (wxtlsbridge.exe): the direct connection failed during connect/handshake and was automatically retried through the bridge. ') +
+            Tr('桥改用 Go 的 TLS 栈并内置根证书做完整校验，没有放宽任何验证。桥随程序自动启动，空闲 15 分钟后自退。', 'The bridge uses Go''s TLS stack with bundled root certificates and full verification; nothing was relaxed. It starts with the app and exits after 15 minutes idle.'));
+      end;
     end;
 
     { 放宽证书校验才连上时，第一轮提示一次：用户有权知道「对面身份没验过」 }
@@ -1261,11 +1274,10 @@ begin
       RelaxedNoticed := True;
       if Assigned(Emit) then
         Emit('notice',
-          Tr('XP 的 WinInet 不支持 SNI、根证书库也偏旧，已放宽证书校验才连上。对端证书：', 'WinInet on XP lacks SNI and has an outdated root store, so certificate checks were relaxed. Peer certificate: ') +
+          Tr('本次请求在放宽证书校验后才连上（tls_relaxed=true 或 --tls-relaxed 已开启）。对端证书：', 'This request succeeded only after relaxing certificate verification (tls_relaxed=true or --tls-relaxed is on). Peer certificate: ') +
           PickStr(out_.ServerCert <> '', out_.ServerCert, Tr('（读取失败）', '(could not read)')) +
-          Tr('。传输仍是加密的，但服务器身份未经校验；', '. Traffic is still encrypted, but the server identity was not verified; ') +
-          Tr('想彻底解决：把 certs 目录里的 .crt 导入「受信任的根证书颁发机构」，', 'to fix this properly, import the .crt files from the certs folder into "Trusted Root Certification Authorities", ') +
-          Tr('并安装 KB968730（XP 的 SHA-256 支持补丁）。', 'and install KB968730 (SHA-256 support for XP).'));
+          Tr('。传输仍是加密的，但服务器身份未经校验，内容可能被中间人转发或篡改；', '. Traffic is still encrypted, but the server identity was not verified; it may be relayed or altered by a man-in-the-middle; ') +
+          Tr('建议关闭该项（删掉配置里的 tls_relaxed 或去掉 --tls-relaxed），让程序走 TLS 桥做完整校验。', 'turn this off (remove tls_relaxed / --tls-relaxed) and let the TLS bridge verify the server instead.'));
     end;
 
     if ShouldCancel <> nil then

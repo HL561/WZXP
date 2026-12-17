@@ -13,7 +13,7 @@ uses
   SysUtils, Classes, SyncObjs, fpjson, wxutil, wxtypes, wxjson, wxconfig,
   wxguard, wxcontext, wxprovider, wxtools, wxwintools, wxmemory, wxmemo, wxskills,
   wxsysenv, wxmcp, wxagent, wxprompt, wxworkdir, wxbrowser, wxhub, wxi18n,
-  wxschedule, wxvision;
+  wxschedule, wxvision, wxhttp;
 
 type
   { 启动参数：只保留桌面版有意义的几项 }
@@ -41,6 +41,7 @@ type
     StaleStop: Integer;
     TokenPct: Integer;
     TokenCap: Integer;
+    TlsRelaxed: Boolean;     // --tls-relaxed：放宽 TLS 证书校验（默认关）
   end;
 
   { 设置页「立即执行」要真的跑一次任务，而执行线程归主窗口管（它才知道
@@ -169,6 +170,7 @@ begin
   Result.StaleStop := 0;
   Result.TokenPct := 0;
   Result.TokenCap := 0;
+  Result.TlsRelaxed := False;
 end;
 
 function ResolveDataDir(const explicit, sub: string): string;
@@ -256,6 +258,13 @@ begin
     Note2('[配置] 未找到，首次保存时写入 ' + FCfgPath, '[Config] not found; will write ' + FCfgPath + ' on first save');
   end;
   FCfg.Path := FCfgPath;
+
+  { TLS 证书校验：默认严格；仅配置 tls_relaxed=true 或命令行 --tls-relaxed 时放宽。
+    必须在任何网络请求（环境探测/更新）之前设置。 }
+  HttpsRelaxedFallback := opt.TlsRelaxed or OptBoolOf(FCfg.TlsRelaxed, False);
+  if HttpsRelaxedFallback then
+    Note2('[网络] 已开启放宽 TLS 证书校验（tls_relaxed）：证书错误将被忽略，仅建议排障时临时使用',
+          '[Network] TLS certificate verification relaxed (tls_relaxed): cert errors are ignored, for troubleshooting only');
 
   { 界面语言先定下来：后面建窗口时控件文案就按它取词。
     这一步不碰配置内容，只是把 ui_lang（或系统语言）解析成「中文/英文」。 }

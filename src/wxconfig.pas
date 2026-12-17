@@ -50,6 +50,9 @@ type
     MCPEnabled: TOptBool;
     MCPDisabled: TStrArr;
     ReadOnly: TOptBool;
+    { 放宽 TLS 证书校验（配置键 tls_relaxed，默认 false/关闭）。
+      打开后直连遇到证书错误会自动忽略再试；默认关闭，出问题优先走 TLS 桥。 }
+    TlsRelaxed: TOptBool;
     { 工具执行超时（秒）。0 = 用内置默认（脚本/命令 90 / 装包 300）。
       只从配置文件读，设置界面不放这一项，避免把高级参数摆到前台。 }
     ToolTimeoutSec: Integer;
@@ -190,6 +193,8 @@ begin
   SetLength(Result.MCPDisabled, 0);
   Result.ReadOnly.Set_ := False;
   Result.ReadOnly.Val := False;
+  Result.TlsRelaxed.Set_ := False;
+  Result.TlsRelaxed.Val := False;
   Result.ToolTimeoutSec := 0;
   Result.DepTimeoutSec := 0;
   Result.MaxSteps := 0;
@@ -263,6 +268,7 @@ begin
   Result.DepTimeoutSec := defaultDepTimeoutSec;
   Result.NetRetryDelaySec := 10;
   Result.NetRetryTimes := 3;
+  Result.TlsRelaxed := NewOptBool(False);   // 默认关闭，显式写进首次生成的配置
   for i := Low(DefaultEngines) to High(DefaultEngines) do
   begin
     e.Name := DefaultEngines[i];
@@ -510,6 +516,8 @@ begin
       cfg.KeepInTray := NewOptBool(JBool(o, 'ui_tray_keep', True));
     if HasKey(o, 'read_only') then
       cfg.ReadOnly := NewOptBool(JBool(o, 'read_only', False));
+    if HasKey(o, 'tls_relaxed') then
+      cfg.TlsRelaxed := NewOptBool(JBool(o, 'tls_relaxed', False));
     cfg.ToolTimeoutSec := JInt(o, 'tool_timeout_sec', 0);
     cfg.DepTimeoutSec := JInt(o, 'dep_timeout_sec', 0);
     cfg.NetRetryDelaySec := JInt(o, 'net_retry_delay_seconds', 0);
@@ -799,6 +807,10 @@ begin
       root.Delete('browser_exe');
     if cfg.ReadOnly.Set_ then
       SetBool(root, 'read_only', cfg.ReadOnly.Val);
+    if cfg.TlsRelaxed.Set_ then
+      SetBool(root, 'tls_relaxed', cfg.TlsRelaxed.Val)
+    else if root.Find('tls_relaxed') <> nil then
+      root.Delete('tls_relaxed');
     { 侧栏可见性：只在用户真的切过之后才写，没切过就保持默认（显示） }
     if cfg.SidebarVisible.Set_ then
       SetBool(root, 'ui_sidebar', cfg.SidebarVisible.Val)

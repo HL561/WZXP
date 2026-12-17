@@ -23,29 +23,34 @@ type
     Status: Integer;
     Body: RawByteString;
     Error: string;
-    { 是否「放宽证书校验」之后才成功的。XP 的 WinInet 不发送 SNI，
-      共享 CDN 会返回别的站点的证书，正常校验必然失败，因此要放宽才能连上。 }
+    { 是否「放宽证书校验」之后才成功的（只在显式开启 tls_relaxed / --tls-relaxed
+      时可能出现；默认关闭，校验失败应报错或走 TLS 桥） }
     Relaxed: Boolean;
     { 放宽时抓到的对端证书主题（CN=...），给用户看它到底连到了谁 }
     ServerCert: string;
     { 本次请求是否经由本机 TLS 桥（wxtlsbridge.exe）转发 }
     Bridged: Boolean;
+    { 失败发生在连接/握手/发包阶段（还没拿到 HTTP 响应）：可以安全换桥重试。
+      读取响应中途断流时不会置位，避免重发 POST 造成重复请求。 }
+    ConnFailed: Boolean;
   end;
 
 var
   { 证书校验失败时是否自动放宽再试一次再发一遍。
-    默认值不是常量：单元初始化时按系统判断 —— 只有主版本 ≤ 5（2000/XP/2003）
-    才默认 True，Vista 及以上默认 False。理由：新系统的根证书库是完整的，
-    走到这一步通常意味着证书真的有问题（过期/域名不符/中间人），静默放宽等于
-    把 MITM 的门槛降成零；而 XP 是历史包袱，只能放宽。
-    想强行改：wxhttp.HttpsRelaxedFallback := True / False。
-    注意：只有在「不走 TLS 桥」直连 HTTPS 时才轮得到它（XP 上正常都有桥）。 }
-  HttpsRelaxedFallback: Boolean = True;
+    **默认关闭（False）**：新老系统都一样，校验失败先报错或由桥用完整校验重试；
+    只有用户在配置里显式写 `"tls_relaxed": true`（或启动参数 `--tls-relaxed`）
+    才会打开。理由：放宽后等于把中间人门槛降为零（API Key/对话/更新包都可能被劫持），
+    必须由用户知情选择，不能按系统版本偷偷开。
+    注意：只有「不走 TLS 桥」直连 HTTPS 时才轮得到它；Win7/8 直连失败会先尝试桥，
+    而放宽一旦打开会先于回落桥生效，因此不建议在 Win8.1 及更早系统上开启。
+    想代码内改：wxhttp.HttpsRelaxedFallback := True / False。 }
+  HttpsRelaxedFallback: Boolean = False;
 
   { 桥的使用策略。
-    tbAuto  ：只有 XP/2003（主版本 5）才走桥，Vista 及以上直连 HTTPS。
-              这样新系统继续用系统证书库（企业自建根、MITM 根都在里面）与
-              系统代理，行为与没加桥之前完全一致；只有 XP 才用桥绕开 schannel。
+    tbAuto  ：XP/2000/2003（主版本 ≤5）直接走桥（schannel 握手阶段就会失败）；
+              Vista / Win7 / Win8 / Win8.1（6.0～6.3）先直连，直连在连接/握手
+              阶段连不上时自动改用桥再试一次；Win10 及以上直连不回落。
+              系统主版本取不到（0）时按老系统处理。
     tbAlways：一律走桥（全系统统一一套 TLS 栈，便于对照排查）。
     tbNever ：从不走桥，纯 WinInet。 }
   TlsBridgeMode: TTlsBridgeMode = tbAuto;
@@ -53,7 +58,7 @@ var
   { 上一次启动桥失败的原因（成功时为空），排错用 }
   TlsBridgeError: string;
 
-{ 系统主版本号 ≥6 时直连，但 WXD_TLS=always 可以强制走桥（自测用） }
+{ 主版本 ≥6（Vista/Win7/Win8/8.1）默认直连、直连失败时自动回落桥；Win10+ 不回落。WXD_TLS=always 可强制走桥（自测用） }
 var
   GTlsModeInit: Boolean = False;
 
@@ -74,8 +79,12 @@ function WinInetHint(code: DWORD): string;
 function TlsBridgeEnsure: Boolean;
 { 当前是否该走桥（按 TlsBridgeMode 与系统版本判断，结果缓存） }
 function TlsBridgeWanted: Boolean;
+{ 直连失败后是否值得尝试桥：Win8.1/8/7/Vista 及以下为 True（XP/2003 本来就走桥） }
+function TlsBridgeFallbackWanted: Boolean;
 { 系统主版本号（5 = 2000/XP/2003，6 = Vista/7/8，10 = 10/11） }
 function OsMajorVersion: DWORD;
+{ 系统次版本号（Win7 = 6.1，Vista/Server2008 = 6.0） }
+function OsMinorVersion: DWORD;
 
 implementation
 
@@ -302,28 +311,70 @@ var
   GBridgeOk: Boolean = False;      { 本进程内已确认桥可用 }
   GBridgeTried: Boolean = False;   { 已尝试过一次，避免反复拉进程 }
   GOsMajor: DWORD = 0;             { 系统主版本号，0 = 取不到 }
+  GOsMinor: DWORD = 0;
   GOsMajorKnown: Boolean = False;
 
-function OsMajorVersion: DWORD;
+procedure OsVersionCached;
 var
   v: TOSVersionInfoW;
+  ov: string;
+  p: Integer;
 begin
-  if not GOsMajorKnown then
+  if GOsMajorKnown then
+    Exit;
+  { 排错/自测用：WXD_TLS_OS=6.1 / 6.2 可在新系统上模拟 Win7 / Win8 的直连失败回落策略 }
+  ov := Trim(SysUtils.GetEnvironmentVariable('WXD_TLS_OS'));
+  if ov <> '' then
   begin
-    FillChar(v, SizeOf(v), 0);
-    v.dwOSVersionInfoSize := SizeOf(v);
-    { 先用 RtlGetVersion 拿真实版本；失败再回退 GetVersionEx。
-      TlsBridgeWanted / HttpsRelaxedFallback 都只看主版本是否 ≤ 5，
-      6.2 与真实的 10 判定一致，所以这处伪装原本不影响功能，只影响显示。 }
-    if RtlGetVersionX(v) = 0 then
-      GOsMajor := v.dwMajorVersion
-    else if GetVersionExW(v) then
-      GOsMajor := v.dwMajorVersion
+    p := Pos('.', ov);
+    if p > 0 then
+    begin
+      GOsMajor := DWORD(StrToIntDef(Copy(ov, 1, p - 1), 0));
+      GOsMinor := DWORD(StrToIntDef(Copy(ov, p + 1, MaxInt), 0));
+    end
     else
-      GOsMajor := 0;
-    GOsMajorKnown := True;
+    begin
+      GOsMajor := DWORD(StrToIntDef(ov, 0));
+      GOsMinor := 0;
+    end;
+    if GOsMajor > 0 then
+    begin
+      GOsMajorKnown := True;
+      Exit;
+    end;
   end;
+  FillChar(v, SizeOf(v), 0);
+  v.dwOSVersionInfoSize := SizeOf(v);
+  { 先用 RtlGetVersion 拿真实版本；失败再回退 GetVersionEx。
+    6.2 与真实的 10 对这处判断结果一致（都 >=6.2 直连），只影响显示精度。 }
+  if RtlGetVersionX(v) = 0 then
+  begin
+    GOsMajor := v.dwMajorVersion;
+    GOsMinor := v.dwMinorVersion;
+  end
+  else if GetVersionExW(v) then
+  begin
+    GOsMajor := v.dwMajorVersion;
+    GOsMinor := v.dwMinorVersion;
+  end
+  else
+  begin
+    GOsMajor := 0;
+    GOsMinor := 0;
+  end;
+  GOsMajorKnown := True;
+end;
+
+function OsMajorVersion: DWORD;
+begin
+  OsVersionCached;
   Result := GOsMajor;
+end;
+
+function OsMinorVersion: DWORD;
+begin
+  OsVersionCached;
+  Result := GOsMinor;
 end;
 
 function TlsBridgeWanted: Boolean;
@@ -350,8 +401,26 @@ begin
   m := OsMajorVersion;
   { 5 = 2000/XP/2003：schannel 太老，必须走桥。
     0 = 版本号取不到，保守起见也走桥（宁可多一跳，也别让用户发不出话）。
-    Vista(6.0) 及以上直连，继续用系统证书库与系统代理。 }
+    Vista(6.0)～Win8.1(6.3) 先直连，失败后再由 TlsBridgeFallbackWanted 触发换桥；
+    Win10(10.0) 及以上不回落，继续用系统证书库与系统代理。 }
   Result := (m = 0) or (m <= 5);
+end;
+
+function TlsBridgeFallbackWanted: Boolean;
+var
+  m, mn: DWORD;
+begin
+  case TlsBridgeMode of
+    tbAlways: Exit(True);
+    tbNever: Exit(False);
+  end;
+  m := OsMajorVersion;
+  mn := OsMinorVersion;
+  { 主版本 0 = 取不到，按老系统；<6 = XP/2003；6.x = Vista(6.0)/Win7(6.1)/
+    Win8(6.2)/Win8.1(6.3)，全部在直连失败时兜底走桥。
+    Win10(10.0) 及以上系统证书与 schannel 足够新，不再兜底。
+    可用 WXD_TLS_OS=6.1 或 6.2 模拟验证。 }
+  Result := (m = 0) or (m <= 6);
 end;
 
 { 桥的 /__ping 是否 200。用直连模式，别让系统代理插手回环地址 }
@@ -553,9 +622,9 @@ begin
   Result := False;
 end;
 
-function DoRequest(const Method, URL, ExtraHeaders: string;
-  const Body: RawByteString; Sink: TStreamSink; out bridged: Boolean;
-  TimeoutMs: Integer = 0): THttpOutcome;
+function DoRequestRaw(const Method, URL, ExtraHeaders: string;
+  const Body: RawByteString; Sink: TStreamSink; ForceBridge: Boolean;
+  out bridged: Boolean; TimeoutMs: Integer = 0): THttpOutcome;
 var
   u: TUrlParts;
   reqUrl, hdr, upUrl: string;
@@ -582,6 +651,7 @@ begin
   Result.Relaxed := False;
   Result.ServerCert := '';
   Result.Bridged := False;
+  Result.ConnFailed := False;
   bridged := False;
 
   reqUrl := URL;
@@ -593,7 +663,8 @@ begin
     XP 的 schannel 在握手阶段就可能直接失败（12157），这条路能彻底绕开它，
     而且证书校验仍然完整（桥内置根证书，不跳过验证）。
     Vista 及以上不走这里，保持「系统证书库 + 系统代理」的原有行为。 }
-  if TlsBridgeWanted and SameText(Copy(reqUrl, 1, 8), 'https://') and TlsBridgeEnsure then
+  if (ForceBridge or TlsBridgeWanted) and SameText(Copy(reqUrl, 1, 8), 'https://') and
+     TlsBridgeEnsure then
   begin
     upUrl := UrlOriginOf(reqUrl);   { 只给 origin，路径留在请求行里，避免拼重复 }
     reqUrl := 'http://127.0.0.1:' + IntToStr(TlsBridgePort) + UrlPathOf(reqUrl);
@@ -648,6 +719,7 @@ begin
     if hConn = nil then
     begin
       errCode := GetLastError;
+      Result.ConnFailed := True;
       Result.Error := Format(Tr('无法连接 %s:%d（错误 %d：%s）', 'Cannot connect to %s:%d (error %d: %s)'),
         [u.Host, u.Port, errCode, WinInetHint(errCode)]);
       Exit;
@@ -667,6 +739,7 @@ begin
         nil, flags, 0);
       if hReq = nil then
       begin
+        Result.ConnFailed := True;
         Result.Error := Format(Tr('无法创建请求（错误 %d）', 'Cannot create request (error %d)'), [GetLastError]);
         Exit;
       end;
@@ -709,6 +782,8 @@ begin
           end;
           if not okSend then
           begin
+            { 还没拿到 HTTP 响应（含 TLS 握手失败/证书被拒）：换桥重试不会造成重复提交 }
+            Result.ConnFailed := True;
             Result.Error := Format(Tr('请求失败（错误 %d：%s）', 'Request failed (error %d: %s)'),
               [errCode, WinInetHint(errCode)]);
             Exit;
@@ -766,12 +841,18 @@ begin
   end;
 end;
 
-function HttpRequest(const Method, URL, ExtraHeaders: string;
-  const Body: RawByteString; Sink: TStreamSink): THttpOutcome;
+function DoRequestAuto(const Method, URL, ExtraHeaders: string;
+  const Body: RawByteString; Sink: TStreamSink; TimeoutMs: Integer): THttpOutcome;
 var
   bridged: Boolean;
+  directErr: string;
+  r2: THttpOutcome;
+  b2: Boolean;
+  wasSecure: Boolean;
 begin
-  Result := DoRequest(Method, URL, ExtraHeaders, Body, Sink, bridged);
+  wasSecure := SameText(Copy(URL, 1, 8), 'https://');
+  Result := DoRequestRaw(Method, URL, ExtraHeaders, Body, Sink, False,
+    bridged, TimeoutMs);
   { 桥空闲自退或被关掉时表现为「连不上 127.0.0.1」：重启一次再试。
     此时请求还没发出去，重试不会产生重复内容。 }
   if bridged and (Pos('12029', Result.Error) > 0) then
@@ -779,8 +860,48 @@ begin
     GBridgeOk := False;
     GBridgeTried := False;
     if TlsBridgeEnsure then
-      Result := DoRequest(Method, URL, ExtraHeaders, Body, Sink, bridged);
+      Result := DoRequestRaw(Method, URL, ExtraHeaders, Body, Sink, False,
+        bridged, TimeoutMs);
   end;
+
+  { 直连在连接/握手/发包阶段没连上，且系统是 Win8.1 及以下（NT 6.x）：
+    改用本机 TLS 桥（Go 的 TLS 栈 + 内置根证书）再试一次。
+    仅限还没拿到 HTTP 响应的失败（ConnFailed），避免重发已送达的 POST。 }
+  if bridged or Result.OK or (not Result.ConnFailed) then
+    Exit;
+  if not TlsBridgeFallbackWanted then
+    Exit;
+  if not wasSecure then
+    Exit;                       { 明文 HTTP 直连失败与 TLS 无关，桥也不代理 http }
+  if not TlsBridgeEnsure then
+  begin
+    if TlsBridgeError <> '' then
+      Result.Error := Result.Error + Tr('；本机 TLS 桥不可用：', '; local TLS bridge unavailable: ') + TlsBridgeError;
+    Exit;
+  end;
+  directErr := Result.Error;
+  r2 := DoRequestRaw(Method, URL, ExtraHeaders, Body, Sink, True, b2, TimeoutMs);
+  if b2 and (Pos('12029', r2.Error) > 0) then
+  begin
+    GBridgeOk := False;
+    GBridgeTried := False;
+    if TlsBridgeEnsure then
+      r2 := DoRequestRaw(Method, URL, ExtraHeaders, Body, Sink, True, b2, TimeoutMs);
+  end;
+  if r2.OK or (r2.Status <> 0) then
+    Result := r2
+  else
+  begin
+    Result := r2;
+    if (directErr <> '') and (directErr <> r2.Error) then
+      Result.Error := r2.Error + Tr('（直连也失败：', '(direct also failed: ') + directErr + '）';
+  end;
+end;
+
+function HttpRequest(const Method, URL, ExtraHeaders: string;
+  const Body: RawByteString; Sink: TStreamSink): THttpOutcome;
+begin
+  Result := DoRequestAuto(Method, URL, ExtraHeaders, Body, Sink, 0);
 end;
 
 function HttpPostJSON(const URL, ExtraHeaders, Body: string): THttpOutcome;
@@ -794,22 +915,12 @@ begin
 end;
 
 function HttpGetTextT(const URL: string; TimeoutMs: Integer): THttpOutcome;
-var
-  bridged: Boolean;
 begin
-  Result := DoRequest('GET', URL, '', '', nil, bridged, TimeoutMs);
-  if bridged and (Pos('12029', Result.Error) > 0) then
-  begin
-    GBridgeOk := False;
-    GBridgeTried := False;
-    if TlsBridgeEnsure then
-      Result := DoRequest('GET', URL, '', '', nil, bridged, TimeoutMs);
-  end;
+  Result := DoRequestAuto('GET', URL, '', '', nil, TimeoutMs);
 end;
 
 initialization
-  { 放宽证书校验只在 XP 家族默认打开；Vista 及以上默认严格（库里有完整根证书，
-    这里再报错通常是真的有问题，不该默默放过）。主程序或测试可以随时改回来。 }
-  HttpsRelaxedFallback := (OsMajorVersion = 0) or (OsMajorVersion <= 5);
+  { 放宽证书校验默认关闭（False），由主程序按配置 tls_relaxed / --tls-relaxed 开启。 }
+  HttpsRelaxedFallback := False;
 
 end.
